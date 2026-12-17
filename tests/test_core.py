@@ -318,12 +318,13 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch, tmp_path: Path
     assert not at_cloud.exception
     assert not at_cloud.metric
 
-    # Local hub mode opens unlocked, keeps 4 main tabs, and puts User access (Admin) in sidebar
+    # Local hub mode opens unlocked, keeps 4 main tabs, puts Admin in sidebar, and shows top Refresh data
     monkeypatch.setenv("MARKETWALA_CLOUD_MODE", "0")
     at = AppTest.from_file(str(app_path), default_timeout=15)
     at.run()
     assert not at.exception
     assert len(at.tabs) == 4
+    assert "top_refresh_btn" in {getattr(el, "key", None) for el in at.button}
     local_btn_keys = {getattr(el, "key", None) for el in at.sidebar.button}
     assert {"refresh_and_push_btn", "push_app_changes_btn", "push_users_to_cloud_btn"}.issubset(local_btn_keys)
     admin_users_tbl = at.sidebar.dataframe[0].value
@@ -358,37 +359,41 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch, tmp_path: Path
     assert {"bse_date_range", "bse_pledge_date_range"}.issubset(bse_date_keys)
     assert "ISIN" in _main_dfs(at)[-1].value.columns
 
-    # Top 5 Bullish / Bearish cards = main[0], main[1]; stocks table = main[2]; flows = main[3]
+    # Watchlist = main[0]; Top 5 Bullish / Bearish = main[1], main[2]; stocks = main[3]; flows = main[4]
     bse_dfs = _main_dfs(at)
-    assert 0 < len(bse_dfs[0].value) <= 5
-    assert (bse_dfs[0].value["Net (₹ Cr)"] > 0).all()
+    watchlist_tbl = bse_dfs[0].value
+    assert "Deal VWAP (₹)" in watchlist_tbl.columns
+    assert "Pledge (30d)" in watchlist_tbl.columns
+    assert not watchlist_tbl.empty
     assert 0 < len(bse_dfs[1].value) <= 5
-    assert (bse_dfs[1].value["Net (₹ Cr)"] < 0).all()
+    assert (bse_dfs[1].value["Net (₹ Cr)"] > 0).all()
+    assert 0 < len(bse_dfs[2].value) <= 5
+    assert (bse_dfs[2].value["Net (₹ Cr)"] < 0).all()
 
-    total_bse_stocks = len(bse_dfs[2].value)
-    assert "Flow bias" in bse_dfs[2].value.columns
-    assert "LTP (₹)" in bse_dfs[2].value.columns
-    assert "Change (%)" in bse_dfs[2].value.columns
-    assert "Move" in bse_dfs[2].value.columns
-    assert set(bse_dfs[2].value["Move"]).issubset({"▲", "▼", "•", "—"})
+    total_bse_stocks = len(bse_dfs[3].value)
+    assert "Flow bias" in bse_dfs[3].value.columns
+    assert "LTP (₹)" in bse_dfs[3].value.columns
+    assert "Change (%)" in bse_dfs[3].value.columns
+    assert "Move" in bse_dfs[3].value.columns
+    assert set(bse_dfs[3].value["Move"]).issubset({"▲", "▼", "•", "—"})
     assert "LTP (₹)" in bse_dfs[-1].value.columns
     assert "Change (%)" in bse_dfs[-1].value.columns
     assert "Move" in bse_dfs[-1].value.columns
     at.get_by_key("bse_stocks_tbl_bias").set_value([BIAS_BULLISH]).run()
     assert not at.exception
-    bullish_df = _main_dfs(at)[2].value
+    bullish_df = _main_dfs(at)[3].value
     assert not bullish_df.empty
     assert (bullish_df["Flow bias"] == BIAS_BULLISH).all()
 
     at.get_by_key("bse_stocks_tbl_bias").set_value(list(at.get_by_key("bse_stocks_tbl_bias").options)).run()
     at.get_by_key("bse_stocks_tbl_inst").set_value("Has FII").run()
     assert not at.exception
-    filtered_bse_stocks = len(_main_dfs(at)[2].value)
+    filtered_bse_stocks = len(_main_dfs(at)[3].value)
     assert 0 < filtered_bse_stocks < total_bse_stocks
 
     at.get_by_key("flows_tbl_cats").set_value(["FII/FPI"]).run()
     assert not at.exception
-    flows_tbl = _main_dfs(at)[3].value
+    flows_tbl = _main_dfs(at)[4].value
     assert (flows_tbl["Category"] == "FII/FPI").all()
 
 
@@ -511,3 +516,59 @@ def test_auth_hashing_and_user_crud(tmp_path: Path) -> None:
 
     assert delete_dashboard_user("rahul.sharma", db_path=db_path)
     assert list_dashboard_users(db_path).empty
+
+
+def test_build_buy_watchlist_ranking_and_pledge_flags() -> None:
+    from datetime import date
+    import pandas as pd
+    from analytics import build_buy_watchlist
+
+    deals = pd.DataFrame(
+        [
+            {
+                "trade_date": date(2026, 12, 17),
+                "deal_type": "BULK",
+                "symbol": "GRINFRA",
+                "security_name": "G R Infraprojects Limited",
+                "client_name": "ICICI PRUDENTIAL MUTUAL FUND",
+                "buy_sell": "BUY",
+                "quantity": 100000,
+                "price": 716.50,
+                "value_cr": 7.165,
+            },
+            {
+                "trade_date": date(2026, 12, 17),
+                "deal_type": "BULK",
+                "symbol": "PROPBUY",
+                "security_name": "Prop Capital Demo Ltd",
+                "client_name": "ALPHA TRADING LLP",
+                "buy_sell": "BUY",
+                "quantity": 100000,
+                "price": 100.00,
+                "value_cr": 10.0,
+            },
+        ]
+    )
+    top = summarize_top_stocks(deals)
+    top["ltp"] = [720.0, 725.0] if top.iloc[0]["symbol"] == "PROPBUY" else [725.0, 720.0]
+    top["pct_change"] = [1.5, -0.5]
+    top["move"] = ["▲", "▼"]
+
+    pledges = pd.DataFrame(
+        [
+            {
+                "trans_date": date(2026, 12, 10),
+                "company_name": "G R INFRAPROJECTS LIMITED",
+                "isin": "INE201P01022",
+                "action_type": "Pledge",
+                "pct_equity": 0.12,
+            }
+        ]
+    )
+
+    wl = build_buy_watchlist(deals, top, pledges_df=pledges)
+    assert list(wl["symbol"]) == ["GRINFRA", "PROPBUY"]
+    assert wl.loc[0, "setup"] == "Strong Bullish Flow"
+    assert wl.loc[0, "deal_vwap"] == 716.5
+    assert wl.loc[0, "pledge_flag"] == "Pledge 0.12% (2026-12-10)"
+    assert wl.loc[1, "pledge_flag"] == "None (30d)"

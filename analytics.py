@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pandas as pd
 
 FII_KEYWORDS = (
@@ -260,4 +262,119 @@ def summarize_fii_dii_pivot(flows_df: pd.DataFrame) -> pd.DataFrame:
     pivot["Combined Net (₹ Cr)"] = (pivot["FII/FPI"] + pivot["DII"]).round(2)
     pivot["FII/FPI"] = pivot["FII/FPI"].round(2)
     pivot["DII"] = pivot["DII"].round(2)
-    return pivot.reset_index(drop=True)
+    return pivot
+
+
+def _alnum_upper(text: object) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(text or "").upper())
+
+
+def _match_latest_pledge_flag(symbol: str, company_name: str, pledges_df: pd.DataFrame | None) -> str:
+    """Return latest 30d promoter pledge/unpledge note for a symbol or 'None (30d)'."""
+    if pledges_df is None or pledges_df.empty:
+        return "None (30d)"
+
+    sym_norm = _alnum_upper(symbol)
+    comp_norm = _alnum_upper(company_name)
+    # Match first two meaningful words (e.g. BAAZARSTYLE / GRINFRA) without trailing LTD/EQ noise
+    comp_words = [
+        _alnum_upper(w)
+        for w in str(company_name or "").upper().split()
+        if _alnum_upper(w) not in {"LIMITED", "LTD", "EQ", "NEW", "RS", "FV"}
+    ]
+    short_stem = "".join(comp_words[:2]) if len(comp_words) >= 2 else (comp_words[0] if comp_words else "")
+
+    matched_mask = pledges_df["isin"].map(_alnum_upper) == sym_norm
+    if comp_norm:
+        comp_col = pledges_df["company_name"].map(_alnum_upper)
+        matched_mask = matched_mask | (comp_col == comp_norm)
+        if len(sym_norm) >= 5:
+            matched_mask = matched_mask | comp_col.str.contains(sym_norm, na=False)
+        if len(short_stem) >= 6:
+            matched_mask = matched_mask | comp_col.str.contains(short_stem, na=False)
+
+    hits = pledges_df[matched_mask]
+    if hits.empty:
+        return "None (30d)"
+    latest = hits.sort_values("trans_date", ascending=False).iloc[0]
+    pct_val = float(latest.get("pct_equity", 0.0) or 0.0)
+    return f"{latest['action_type']} {pct_val:.2f}% ({latest['trans_date']})"
+
+
+def build_buy_watchlist(
+    deals_df: pd.DataFrame,
+    top_stocks: pd.DataFrame,
+    pledges_df: pd.DataFrame | None = None,
+    max_rows: int = 10,
+) -> pd.DataFrame:
+    """Rank top bullish & institutional-absorption candidates with entry VWAP and pledge flags.
+
+    Strictly reflects historical deal-flow imbalance and disclosures — not investment advice.
+    """
+    if top_stocks.empty or deals_df.empty:
+        return pd.DataFrame()
+
+    candidates = top_stocks[top_stocks["flow_bias"].isin((BIAS_BULLISH, BIAS_MIXED_INST_BUY))].copy()
+    if candidates.empty:
+        return pd.DataFrame()
+
+    buy_deals = deals_df[deals_df["buy_sell"] == "BUY"].copy()
+    vwap_map: dict[str, float] = {}
+    buyers_map: dict[str, str] = {}
+    if not buy_deals.empty:
+        for sym, grp in buy_deals.groupby("symbol"):
+            qty_sum = float(grp["quantity"].sum())
+            val_sum_cr = float(grp["value_cr"].sum())
+            if qty_sum > 0 and val_sum_cr > 0:
+                vwap_map[str(sym)] = round((val_sum_cr * 1e7) / qty_sum, 2)
+            uniq_buyers = list(dict.fromkeys(str(c) for c in grp["client_name"] if c))
+            buyers_map[str(sym)] = ", ".join(uniq_buyers[:3])
+
+    rows: list[dict] = []
+    for _, r in candidates.iterrows():
+        sym = str(r["symbol"])
+        inst_net = round(float(r.get("fii_net_cr", 0.0) or 0.0) + float(r.get("dii_net_cr", 0.0) or 0.0), 2)
+        bias = str(r["flow_bias"])
+        if bias == BIAS_BULLISH and inst_net > 0:
+            setup, tier = "Strong Bullish Flow", 0
+        elif bias == BIAS_BULLISH:
+            setup, tier = "Bullish Flow", 1
+        else:
+            setup, tier = "Inst. Absorption", 2
+
+        ltp_val = r.get("ltp")
+        ltp_float = float(ltp_val) if ltp_val is not None and pd.notna(ltp_val) else None
+        pct_val = r.get("pct_change")
+        pct_float = float(pct_val) if pct_val is not None and pd.notna(pct_val) else None
+        deal_vwap = vwap_map.get(sym)
+        vs_deal = (
+            round(((ltp_float - deal_vwap) / deal_vwap) * 100.0, 2)
+            if ltp_float and deal_vwap and deal_vwap > 0
+            else None
+        )
+        pledge_note = _match_latest_pledge_flag(sym, str(r.get("security_name", "")), pledges_df)
+
+        rows.append(
+            {
+                "_tier": tier,
+                "symbol": sym,
+                "security_name": str(r.get("security_name", sym)),
+                "setup": setup,
+                "ltp": ltp_float,
+                "pct_change": pct_float,
+                "move": str(r.get("move", "—") or "—"),
+                "deal_vwap": deal_vwap,
+                "vs_deal_pct": vs_deal,
+                "net_value_cr": round(float(r["net_value_cr"]), 2),
+                "inst_net_cr": inst_net,
+                "pledge_flag": pledge_note,
+                "key_buyers": buyers_map.get(sym) or str(r.get("top_clients", "")),
+                "last_trade_date": r.get("last_trade_date"),
+            }
+        )
+
+    out = pd.DataFrame(rows).sort_values(
+        ["_tier", "inst_net_cr", "net_value_cr"],
+        ascending=[True, False, False],
+    )
+    return out.drop(columns=["_tier"]).head(max_rows).reset_index(drop=True).reset_index(drop=True)

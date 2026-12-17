@@ -18,6 +18,7 @@ from analytics import (
     GROUP_DII,
     GROUP_FII,
     GROUP_OTHER,
+    build_buy_watchlist,
     enrich_deals_df,
     summarize_fii_dii_pivot,
     summarize_top_clients,
@@ -269,34 +270,42 @@ def _run_push_app_changes() -> None:
         st.sidebar.error(f"GitHub push failed: {push_msg}")
 
 
-def _run_refresh_and_push() -> None:
-    """Fetch all NSE & BSE deals, FII/DII flows, 30d pledges, clear quote caches, and push to GitHub."""
+def _refresh_all_market_feeds() -> tuple[str, list[str]]:
+    """Fetch NSE flows/deals, BSE deals, and 30d pledges into SQLite and clear quote caches."""
     errors: list[str] = []
-    with st.spinner("Refreshing NSE & BSE data and pushing to GitHub..."):
-        flows_count, nse_deals_count, nse_errors = _fetch_nse_into_db()
-        errors.extend(nse_errors)
+    flows_count, nse_deals_count, nse_errors = _fetch_nse_into_db()
+    errors.extend(nse_errors)
 
-        bse_deals_count, bse_err = _fetch_bse_into_db()
-        if bse_err:
-            errors.append(f"BSE deals: {bse_err}")
+    bse_deals_count, bse_err = _fetch_bse_into_db()
+    if bse_err:
+        errors.append(f"BSE deals: {bse_err}")
 
-        bse_pledges_count, bse_p_err = _fetch_pledges_into_db("BSE", lookback_days=30)
-        if bse_p_err:
-            errors.append(f"BSE pledges: {bse_p_err}")
+    bse_pledges_count, bse_p_err = _fetch_pledges_into_db("BSE", lookback_days=30)
+    if bse_p_err:
+        errors.append(f"BSE pledges: {bse_p_err}")
 
-        nse_pledges_count, nse_p_err = _fetch_pledges_into_db("NSE", lookback_days=30)
-        if nse_p_err:
-            errors.append(f"NSE pledges: {nse_p_err}")
+    nse_pledges_count, nse_p_err = _fetch_pledges_into_db("NSE", lookback_days=30)
+    if nse_p_err:
+        errors.append(f"NSE pledges: {nse_p_err}")
 
-        _cached_nse_quotes.clear()
-        _cached_bse_quotes.clear()
+    _cached_nse_quotes.clear()
+    _cached_bse_quotes.clear()
+    _cached_bse_isin_map.clear()
 
-        push_ok, push_msg = push_db_to_github()
-
-    st.sidebar.success(
+    summary = (
         f"Refreshed: {flows_count} FII/DII, {nse_deals_count} NSE & {bse_deals_count} BSE deals, "
         f"{nse_pledges_count} NSE & {bse_pledges_count} BSE pledges."
     )
+    return summary, errors
+
+
+def _run_refresh_and_push() -> None:
+    """Fetch all NSE & BSE deals, FII/DII flows, 30d pledges, clear quote caches, and push to GitHub."""
+    with st.spinner("Refreshing NSE & BSE data and pushing to GitHub..."):
+        summary, errors = _refresh_all_market_feeds()
+        push_ok, push_msg = push_db_to_github()
+
+    st.sidebar.success(summary)
     if errors:
         for err in errors:
             st.sidebar.warning(err)
@@ -304,6 +313,21 @@ def _run_refresh_and_push() -> None:
         st.sidebar.info(push_msg)
     else:
         st.sidebar.error(f"GitHub push failed: {push_msg}")
+
+
+def _run_top_refresh(*, is_cloud: bool) -> None:
+    """Refresh live market feeds (local hub) or reload live quotes/snapshot (Cloud)."""
+    if is_cloud:
+        _cached_nse_quotes.clear()
+        _cached_bse_quotes.clear()
+        _cached_bse_isin_map.clear()
+        st.session_state["top_refresh_notice"] = ("Refreshed live prices and latest Cloud snapshot.", [])
+        st.rerun()
+
+    with st.spinner("Refreshing NSE & BSE feeds and live prices..."):
+        summary, errors = _refresh_all_market_feeds()
+    st.session_state["top_refresh_notice"] = (summary, errors)
+    st.rerun()
 
 
 def _render_sidebar(active_exchange: str, *, is_cloud: bool) -> bool:
@@ -612,14 +636,95 @@ def _render_top_bias_cards(top_stocks: pd.DataFrame, exchange: str) -> None:
                     )
 
 
+def _render_buy_watchlist(
+    filtered_deals: pd.DataFrame,
+    top_stocks: pd.DataFrame,
+    pledges_df: pd.DataFrame,
+    exchange: str,
+) -> None:
+    """Render data-driven buy-side watchlist from institutional bulk/block flows & 30d pledges."""
+    watchlist_df = build_buy_watchlist(filtered_deals, top_stocks, pledges_df=pledges_df, max_rows=10)
+    wl_prefix = f"{exchange.lower()}_watchlist"
+
+    with st.container(border=True):
+        controls = _table_card_header(
+            f"Buy-side watchlist ({exchange} deal-flow screening)",
+            "Ranked from net institutional buy imbalance, buy VWAP, and 30d promoter pledges — data screening only, not investment advice.",
+        )
+        if watchlist_df.empty:
+            st.info(f"No bullish or institutional-absorption {exchange} candidates match the active date range and deal filters.")
+            return
+
+        avail_setups = list(dict.fromkeys(watchlist_df["setup"].tolist()))
+        with controls.popover("Filter", icon=":material/filter_list:"):
+            sel_setups = st.pills(
+                "Flow setup",
+                options=avail_setups,
+                default=avail_setups,
+                selection_mode="multi",
+                key=f"{wl_prefix}_setups",
+            )
+            hide_extended = st.toggle(
+                "Hide extended (>5% above deal VWAP)",
+                value=False,
+                key=f"{wl_prefix}_hide_extended",
+            )
+            hide_pledged = st.toggle(
+                "Hide stocks with 30d pledge disclosures",
+                value=False,
+                key=f"{wl_prefix}_hide_pledged",
+            )
+
+        filtered_wl = watchlist_df[watchlist_df["setup"].isin(list(sel_setups))].copy()
+        if hide_extended:
+            filtered_wl = filtered_wl[filtered_wl["vs_deal_pct"].isna() | (filtered_wl["vs_deal_pct"] <= 5.0)]
+        if hide_pledged:
+            filtered_wl = filtered_wl[~filtered_wl["pledge_flag"].str.startswith("Pledge")]
+
+        if len(filtered_wl) != len(watchlist_df):
+            st.caption(f"Watchlist filter active: showing {len(filtered_wl)} of {len(watchlist_df)} candidates.")
+
+        wl_cols = {
+            "symbol": "Symbol",
+            "security_name": "Company",
+            "setup": "Setup",
+            "ltp": "LTP (₹)",
+            "pct_change": "Change (%)",
+            "move": "Move",
+            "deal_vwap": "Deal VWAP (₹)",
+            "vs_deal_pct": "vs Deal (%)",
+            "net_value_cr": "Net flow (₹ Cr)",
+            "inst_net_cr": "Inst. net (₹ Cr)",
+            "pledge_flag": "Pledge (30d)",
+            "key_buyers": "Key buyers",
+            "last_trade_date": "Deal date",
+        }
+        wl_view = filtered_wl[list(wl_cols.keys())].rename(columns=wl_cols)
+        st.dataframe(
+            _style_price_dataframe(wl_view),
+            column_config={
+                "LTP (₹)": st.column_config.NumberColumn("LTP (₹)", format="₹%.2f"),
+                "Deal VWAP (₹)": st.column_config.NumberColumn("Deal VWAP (₹)", format="₹%.2f"),
+                "Change (%)": st.column_config.NumberColumn("Change (%)", format="%.2f%%"),
+                "vs Deal (%)": st.column_config.NumberColumn("vs Deal (%)", format="%.2f%%"),
+            },
+            hide_index=True,
+            key=f"{wl_prefix}_df",
+            alt=f"{exchange} buy-side stock watchlist ranked by institutional net flow, entry VWAP, and promoter pledges",
+        )
+
+
 def _render_top_stocks_tab(
     filtered_deals: pd.DataFrame,
     top_stocks: pd.DataFrame,
+    pledges_df: pd.DataFrame,
     exchange: str,
 ) -> None:
     if top_stocks.empty:
         st.info(f"No {exchange} bulk or block deals match your current filters.")
         return
+
+    _render_buy_watchlist(filtered_deals, top_stocks, pledges_df, exchange)
 
     chart_col1, chart_col2 = st.columns(2)
 
@@ -1597,15 +1702,32 @@ def main() -> None:
             st.caption(
                 "Switch between NSE and BSE to explore Bulk & Block Deals alongside daily FII/DII cash flows."
             )
-        exchange = st.segmented_control(
-            "Select exchange",
-            options=["NSE", "BSE"],
-            default="NSE",
-            required=True,
-            key="selected_exchange",
-            bind="query-params",
-            width="content",
-        )
+        with st.container(horizontal=True, vertical_alignment="bottom", width="content"):
+            exchange = st.segmented_control(
+                "Select exchange",
+                options=["NSE", "BSE"],
+                default="NSE",
+                required=True,
+                key="selected_exchange",
+                bind="query-params",
+                width="content",
+            )
+            if st.button(
+                "Refresh data",
+                icon=":material/refresh:",
+                key="top_refresh_btn",
+                help="Fetch latest NSE & BSE deals, FII/DII flows, 30d pledges, and live prices"
+                if not is_cloud
+                else "Refresh live share prices and reload latest snapshot",
+            ):
+                _run_top_refresh(is_cloud=is_cloud)
+
+    refresh_notice = st.session_state.pop("top_refresh_notice", None)
+    if refresh_notice:
+        notice_msg, notice_errors = refresh_notice
+        st.success(notice_msg)
+        for err in notice_errors:
+            st.warning(err)
 
     use_demo = _render_sidebar(exchange, is_cloud=is_cloud)
     flows_df, deals_df, pledges_df, is_demo = _load_active_datasets(exchange, use_demo)
@@ -1642,7 +1764,7 @@ def main() -> None:
         ]
     )
     with tab_stocks:
-        _render_top_stocks_tab(filtered_deals, top_stocks, exchange)
+        _render_top_stocks_tab(filtered_deals, top_stocks, pledges_df, exchange)
     with tab_flows:
         _render_flows_tab(flows_df, exchange)
     with tab_clients:
