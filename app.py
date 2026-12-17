@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -32,6 +30,7 @@ from bse_client import (
     generate_pledge_demo_data,
     parse_bse_deals_csv,
 )
+from git_sync import push_app_changes_to_github, push_db_to_github
 from nse_client import (
     NseClient,
     NseFetchError,
@@ -251,49 +250,15 @@ def _is_cloud_environment() -> bool:
     return False
 
 
-def _find_git_executable() -> str | None:
-    """Locate git executable on PATH or default Windows Git install path."""
-    found = shutil.which("git")
-    if found:
-        return found
-    win_default = Path(r"C:\Program Files\Git\cmd\git.exe")
-    return str(win_default) if win_default.exists() else None
+def _run_push_app_changes() -> None:
+    """Commit and push local app changes to GitHub without modifying the market snapshot."""
+    with st.spinner("Pushing app changes to GitHub & Streamlit Cloud..."):
+        push_ok, push_msg = push_app_changes_to_github()
 
-
-def _push_db_to_github() -> tuple[bool, str]:
-    """Stage, commit, and push data/nse_dashboard.db to origin main."""
-    git_exe = _find_git_executable()
-    if not git_exe:
-        return False, "Git CLI was not found on this machine."
-
-    repo_dir = str(Path(__file__).resolve().parent)
-
-    def _run_git(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [git_exe, *args],
-            cwd=repo_dir,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-
-    add_res = _run_git("add", "data/nse_dashboard.db")
-    if add_res.returncode != 0:
-        return False, add_res.stderr.strip() or "git add failed."
-
-    status_res = _run_git("status", "--porcelain", "data/nse_dashboard.db")
-    if not status_res.stdout.strip():
-        return True, "Database unchanged — GitHub & Streamlit Cloud are already up to date."
-
-    commit_res = _run_git("commit", "-m", f"Refresh market snapshot ({date.today().isoformat()})")
-    if commit_res.returncode != 0:
-        return False, commit_res.stderr.strip() or commit_res.stdout.strip() or "git commit failed."
-
-    push_res = _run_git("push", "origin", "main")
-    if push_res.returncode != 0:
-        return False, push_res.stderr.strip() or push_res.stdout.strip() or "git push failed."
-
-    return True, "Pushed updated snapshot to GitHub; Streamlit Cloud will redeploy shortly."
+    if push_ok:
+        st.sidebar.success(push_msg)
+    else:
+        st.sidebar.error(f"GitHub push failed: {push_msg}")
 
 
 def _run_refresh_and_push() -> None:
@@ -318,7 +283,7 @@ def _run_refresh_and_push() -> None:
         _cached_nse_quotes.clear()
         _cached_bse_quotes.clear()
 
-        push_ok, push_msg = _push_db_to_github()
+        push_ok, push_msg = push_db_to_github()
 
     st.sidebar.success(
         f"Refreshed: {flows_count} FII/DII, {nse_deals_count} NSE & {bse_deals_count} BSE deals, "
@@ -348,6 +313,15 @@ def _render_sidebar(active_exchange: str, *, is_cloud: bool) -> bool:
         help="Fetch latest NSE & BSE deals, FII/DII flows, 30d pledges, live prices, and push to GitHub.",
     ):
         _run_refresh_and_push()
+
+    if st.sidebar.button(
+        "Push app changes to Cloud",
+        icon=":material/publish:",
+        width="stretch",
+        key="push_app_changes_btn",
+        help="Commit and push local app, config, and test changes to GitHub so Streamlit Cloud redeploys.",
+    ):
+        _run_push_app_changes()
 
     use_demo = st.sidebar.toggle(
         "Preview with sample demo data",
@@ -409,42 +383,82 @@ def _load_active_datasets(
     return flows_df, deals_df, pledges_df, False
 
 
-def _apply_sidebar_filters(deals_df: pd.DataFrame, exchange: str) -> pd.DataFrame:
+def _apply_sidebar_filters(
+    deals_df: pd.DataFrame, pledges_df: pd.DataFrame, exchange: str
+) -> tuple[pd.DataFrame, tuple[date, date, str] | None]:
+    if not deals_df.empty or not pledges_df.empty:
+        st.sidebar.subheader(f"{exchange} filters")
+
     if deals_df.empty:
-        return deals_df
-
-    enriched = enrich_deals_df(deals_df)
-    min_date = enriched["trade_date"].min()
-    max_date = enriched["trade_date"].max()
-
-    st.sidebar.subheader(f"{exchange} filters")
-    date_range = st.sidebar.date_input(
-        "Trade date range",
-        value=(min_date, max_date),
-        min_value=min_date,
-        max_value=max_date,
-        key=f"{exchange.lower()}_date_range",
-    )
-    avail_deal_types = sorted(enriched["deal_type"].unique().tolist())
-    deal_types = st.sidebar.pills(
-        "Deal type",
-        options=avail_deal_types,
-        default=avail_deal_types,
-        selection_mode="multi",
-        key=f"{exchange.lower()}_deal_types",
-    )
-
-    if isinstance(date_range, tuple) and len(date_range) == 2:
-        start_dt, end_dt = date_range
+        filtered_deals = deals_df
     else:
-        start_dt = end_dt = date_range
+        enriched = enrich_deals_df(deals_df)
+        min_date = enriched["trade_date"].min()
+        max_date = enriched["trade_date"].max()
 
-    mask = (
-        (enriched["trade_date"] >= start_dt)
-        & (enriched["trade_date"] <= end_dt)
-        & (enriched["deal_type"].isin(list(deal_types)))
-    )
-    return enriched.loc[mask].copy()
+        date_range = st.sidebar.date_input(
+            "Trade date range",
+            value=(min_date, max_date),
+            min_value=min_date,
+            max_value=max_date,
+            key=f"{exchange.lower()}_date_range",
+        )
+        avail_deal_types = sorted(enriched["deal_type"].unique().tolist())
+        deal_types = st.sidebar.pills(
+            "Deal type",
+            options=avail_deal_types,
+            default=avail_deal_types,
+            selection_mode="multi",
+            key=f"{exchange.lower()}_deal_types",
+        )
+
+        if isinstance(date_range, tuple):
+            if len(date_range) == 2:
+                start_dt, end_dt = date_range
+            elif len(date_range) == 1:
+                start_dt = end_dt = date_range[0]
+            else:
+                start_dt, end_dt = min_date, max_date
+        else:
+            start_dt = end_dt = date_range
+
+        mask = (
+            (enriched["trade_date"] >= start_dt)
+            & (enriched["trade_date"] <= end_dt)
+            & (enriched["deal_type"].isin(list(deal_types)))
+        )
+        filtered_deals = enriched.loc[mask].copy()
+
+    pledge_filter_bounds: tuple[date, date, str] | None = None
+    if not pledges_df.empty:
+        p_prefix = f"{exchange.lower()}_pledge"
+        date_field_label = st.session_state.get(f"{p_prefix}_date_field", "Transaction date")
+        date_col = "trans_date" if date_field_label == "Transaction date" else "disclosed_date"
+        today = date.today()
+        min_dt = pledges_df[date_col].min()
+        max_dt = pledges_df[date_col].max()
+        picker_min = min(min_dt, today - timedelta(days=30))
+        picker_max = max(max_dt, today)
+        default_start = min(max_dt, max(min_dt, today - timedelta(days=30)))
+        pledge_dates = st.sidebar.date_input(
+            "Promoter pledge date range",
+            value=(default_start, picker_max),
+            min_value=picker_min,
+            max_value=picker_max,
+            key=f"{p_prefix}_date_range",
+        )
+        if isinstance(pledge_dates, tuple):
+            if len(pledge_dates) == 2:
+                p_start, p_end = pledge_dates
+            elif len(pledge_dates) == 1:
+                p_start = p_end = pledge_dates[0]
+            else:
+                p_start, p_end = default_start, picker_max
+        else:
+            p_start = p_end = pledge_dates
+        pledge_filter_bounds = (p_start, p_end, date_col)
+
+    return filtered_deals, pledge_filter_bounds
 
 
 def _render_kpis(
@@ -1122,7 +1136,12 @@ def _render_clients_tab(filtered_deals: pd.DataFrame, exchange: str) -> None:
         )
 
 
-def _render_pledges_tab(pledges_df: pd.DataFrame, exchange: str, is_demo: bool) -> None:
+def _render_pledges_tab(
+    pledges_df: pd.DataFrame,
+    exchange: str,
+    is_demo: bool,
+    pledge_filter_bounds: tuple[date, date, str] | None,
+) -> None:
     p_prefix = f"{exchange.lower()}_pledge"
     feed_desc = (
         "NSE SAST Reg 31/32 promoter share pledges (creations), releases, and invocations."
@@ -1132,15 +1151,16 @@ def _render_pledges_tab(pledges_df: pd.DataFrame, exchange: str, is_demo: bool) 
     st.subheader(f"Promoter pledges & unpledges ({exchange})")
     st.caption(feed_desc)
 
-    if pledges_df.empty:
+    if pledges_df.empty or pledge_filter_bounds is None:
         st.info(
-            f"No {exchange} promoter pledge/unpledge data is stored locally yet. Click **Fetch {exchange} pledges (30d)** "
+            f"No {exchange} promoter pledge/unpledge data is stored locally yet. Click **Refresh data & push to Cloud** "
             "in the left sidebar or enable **Preview with sample demo data**."
         )
         return
 
+    p_start, p_end, _ = pledge_filter_bounds
     with st.container(border=True):
-        c1, c2, c3, c4 = st.columns([1.1, 1.2, 1.2, 1.5], vertical_alignment="bottom")
+        c1, c2, c3 = st.columns([1.1, 1.3, 1.6], vertical_alignment="bottom")
         with c1:
             date_field_label = st.segmented_control(
                 "Date field",
@@ -1150,25 +1170,11 @@ def _render_pledges_tab(pledges_df: pd.DataFrame, exchange: str, is_demo: bool) 
                 key=f"{p_prefix}_date_field",
             )
         date_col = "trans_date" if date_field_label == "Transaction date" else "disclosed_date"
-        today = date.today()
-        min_dt = pledges_df[date_col].min()
-        max_dt = pledges_df[date_col].max()
-        picker_min = min(min_dt, today - timedelta(days=30))
-        picker_max = max(max_dt, today)
-        default_start = min(max_dt, max(min_dt, today - timedelta(days=30)))
-        with c2:
-            pledge_dates = st.date_input(
-                "Date range",
-                value=(default_start, picker_max),
-                min_value=picker_min,
-                max_value=picker_max,
-                key=f"{p_prefix}_date_range",
-            )
         avail_actions = [
             act for act in ("Pledge", "Unpledge", "Invocation", "Other")
             if act in set(pledges_df["action_type"])
         ]
-        with c3:
+        with c2:
             sel_actions = st.pills(
                 "Action",
                 options=avail_actions,
@@ -1176,18 +1182,13 @@ def _render_pledges_tab(pledges_df: pd.DataFrame, exchange: str, is_demo: bool) 
                 selection_mode="multi",
                 key=f"{p_prefix}_actions",
             )
-        with c4:
+        with c3:
             placeholder = "e.g. MOSCHIP, RAMCOCEM, or INFINA" if exchange == "NSE" else "e.g. MARKOLINES, SOLARA, or TATA CAPITAL"
             pledge_query = st.text_input(
                 f"Search {exchange} company, promoter, or lender",
                 placeholder=placeholder,
                 key=f"{p_prefix}_search_query",
             ).strip().upper()
-
-    if isinstance(pledge_dates, tuple) and len(pledge_dates) == 2:
-        p_start, p_end = pledge_dates
-    else:
-        p_start = p_end = pledge_dates
 
     filtered = pledges_df[
         (pledges_df[date_col] >= p_start)
@@ -1406,7 +1407,7 @@ def main() -> None:
             )
         return
 
-    filtered_deals = _apply_sidebar_filters(deals_df, exchange)
+    filtered_deals, pledge_filter_bounds = _apply_sidebar_filters(deals_df, pledges_df, exchange)
     top_stocks = summarize_top_stocks(filtered_deals)
     filtered_deals, top_stocks = _attach_deal_quotes(filtered_deals, top_stocks, exchange, is_demo)
 
@@ -1427,7 +1428,7 @@ def main() -> None:
     with tab_clients:
         _render_clients_tab(filtered_deals, exchange)
     with tab_pledges:
-        _render_pledges_tab(pledges_df, exchange, is_demo)
+        _render_pledges_tab(pledges_df, exchange, is_demo, pledge_filter_bounds)
 
 
 if __name__ == "__main__":

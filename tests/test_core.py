@@ -280,22 +280,26 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch) -> None:
     assert not at_cloud.exception
     sidebar_keys = {getattr(el, "key", None) for el in at_cloud.sidebar.button}
     assert "refresh_and_push_btn" not in sidebar_keys
+    assert "push_app_changes_btn" not in sidebar_keys
     assert not at_cloud.sidebar.text_input
     assert not at_cloud.sidebar.multiselect
 
-    # Local hub mode shows the single Refresh data & push to Cloud button
+    # Local hub mode shows both Refresh data & push to Cloud and Push app changes to Cloud
     monkeypatch.setenv("MARKETWALA_CLOUD_MODE", "0")
     at = AppTest.from_file(str(app_path), default_timeout=15)
     at.run()
     assert not at.exception
     local_btn_keys = {getattr(el, "key", None) for el in at.sidebar.button}
     assert "refresh_and_push_btn" in local_btn_keys
+    assert "push_app_changes_btn" in local_btn_keys
 
-    # Demo mode on NSE view: 4 top KPIs + 4 pledge KPIs = 8 metrics
+    # Demo mode on NSE view: 4 top KPIs + 4 pledge KPIs = 8 metrics; both date filters in sidebar
     at.sidebar.toggle(key="demo_mode_toggle").set_value(True).run()
     assert not at.exception
     assert len(at.metric) == 8
     assert "NSE" in at.metric[2].label
+    nse_date_keys = {getattr(el, "key", None) for el in at.sidebar.date_input}
+    assert {"nse_date_range", "nse_pledge_date_range"}.issubset(nse_date_keys)
 
     # Filter NSE Promoter pledges tab to Unpledge only
     at.get_by_key("nse_pledge_actions").set_value(["Unpledge"]).run()
@@ -310,6 +314,8 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch) -> None:
     assert not at.exception
     assert len(at.metric) == 8
     assert "BSE" in at.metric[2].label
+    bse_date_keys = {getattr(el, "key", None) for el in at.sidebar.date_input}
+    assert {"bse_date_range", "bse_pledge_date_range"}.issubset(bse_date_keys)
     assert "ISIN" in at.dataframe[-1].value.columns
 
     # Top 5 Bullish / Bearish cards = dataframe[0], dataframe[1]; stocks table = dataframe[2]; flows = dataframe[3]
@@ -343,3 +349,60 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch) -> None:
     assert not at.exception
     flows_tbl = at.dataframe[3].value
     assert (flows_tbl["Category"] == "FII/FPI").all()
+
+
+def test_git_push_helpers_isolate_app_and_db_changes(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    import git_sync
+    from git_sync import find_git_executable, push_app_changes_to_github, push_db_to_github
+
+    git_exe = find_git_executable()
+    assert git_exe is not None
+
+    work = tmp_path / "work"
+    work.mkdir()
+
+    def _git(cwd: Path, *args: str) -> str:
+        res = subprocess.run([git_exe, *args], cwd=str(cwd), capture_output=True, text=True)
+        assert res.returncode == 0, f"git {' '.join(args)} failed: {res.stderr or res.stdout}"
+        return res.stdout.strip()
+
+    _git(work, "init", "-b", "main")
+    _git(work, "config", "user.name", "Test User")
+    _git(work, "config", "user.email", "test@example.com")
+
+    (work / "app.py").write_text("print('v1')\n", encoding="utf-8")
+    (work / "data").mkdir()
+    (work / "data" / "nse_dashboard.db").write_bytes(b"db-v1")
+    _git(work, "add", ".")
+    _git(work, "commit", "-m", "initial")
+
+    orig_run = subprocess.run
+    remote_calls: list[tuple[str, ...]] = []
+
+    def _fake_run(cmd, *args, **kwargs):
+        git_sub = cmd[1] if len(cmd) > 1 else ""
+        if git_sub in {"fetch", "pull", "push", "rev-list"}:
+            remote_calls.append(tuple(cmd[1:]))
+            stdout = "1" if git_sub == "rev-list" else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(git_sync.subprocess, "run", _fake_run)
+
+    # Modify both app.py and data/nse_dashboard.db, then push app changes only
+    (work / "app.py").write_text("print('v2')\n", encoding="utf-8")
+    (work / "data" / "nse_dashboard.db").write_bytes(b"db-v2")
+    ok_app, _ = push_app_changes_to_github(repo_dir=work)
+    assert ok_app
+    assert "data/nse_dashboard.db" in _git(work, "status", "--porcelain")
+    assert "Update dashboard app" in _git(work, "log", "-1", "--pretty=%s")
+    assert ("push", "origin", "main") in remote_calls
+
+    # Now push DB snapshot separately
+    remote_calls.clear()
+    ok_db, _ = push_db_to_github(repo_dir=work)
+    assert ok_db
+    assert _git(work, "status", "--porcelain") == ""
+    assert "Refresh market snapshot" in _git(work, "log", "-1", "--pretty=%s")
+    assert ("push", "origin", "main") in remote_calls
