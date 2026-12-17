@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 from datetime import date, timedelta
+from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
@@ -230,88 +234,120 @@ def _fetch_pledges_into_db(exchange: str, lookback_days: int = 30) -> tuple[int,
         return 0, str(exc)
 
 
-def _run_exchange_fetch(exchange: str) -> None:
-    if exchange == "NSE":
-        with st.spinner("Connecting to NSE India and storing snapshot..."):
-            flows_count, deals_count, errors = _fetch_nse_into_db()
-        if errors:
-            for err in errors:
-                st.sidebar.error(err)
-            st.sidebar.info(
-                "NSE uses strict bot protection. If automated requests return 403, "
-                "download the Bulk/Block CSV from nseindia.com and upload it below."
-            )
-        else:
-            st.sidebar.success(f"Saved {flows_count} FII/DII rows & {deals_count} NSE deals.")
-    else:
-        with st.spinner("Connecting to BSE India and storing snapshot..."):
-            bse_count, bse_err = _fetch_bse_into_db()
+def _is_cloud_environment() -> bool:
+    """Return True when running on Streamlit Community Cloud (or forced via env var)."""
+    override = os.environ.get("MARKETWALA_CLOUD_MODE", "").strip().lower()
+    if override in ("1", "true", "yes"):
+        return True
+    if override in ("0", "false", "no"):
+        return False
+    if Path("/mount/src").exists() or bool(os.environ.get("STREAMLIT_SHARING_MODE")):
+        return True
+    try:
+        if ".streamlit.app" in (st.context.url or "").lower():
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _find_git_executable() -> str | None:
+    """Locate git executable on PATH or default Windows Git install path."""
+    found = shutil.which("git")
+    if found:
+        return found
+    win_default = Path(r"C:\Program Files\Git\cmd\git.exe")
+    return str(win_default) if win_default.exists() else None
+
+
+def _push_db_to_github() -> tuple[bool, str]:
+    """Stage, commit, and push data/nse_dashboard.db to origin main."""
+    git_exe = _find_git_executable()
+    if not git_exe:
+        return False, "Git CLI was not found on this machine."
+
+    repo_dir = str(Path(__file__).resolve().parent)
+
+    def _run_git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [git_exe, *args],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    add_res = _run_git("add", "data/nse_dashboard.db")
+    if add_res.returncode != 0:
+        return False, add_res.stderr.strip() or "git add failed."
+
+    status_res = _run_git("status", "--porcelain", "data/nse_dashboard.db")
+    if not status_res.stdout.strip():
+        return True, "Database unchanged — GitHub & Streamlit Cloud are already up to date."
+
+    commit_res = _run_git("commit", "-m", f"Refresh market snapshot ({date.today().isoformat()})")
+    if commit_res.returncode != 0:
+        return False, commit_res.stderr.strip() or commit_res.stdout.strip() or "git commit failed."
+
+    push_res = _run_git("push", "origin", "main")
+    if push_res.returncode != 0:
+        return False, push_res.stderr.strip() or push_res.stdout.strip() or "git push failed."
+
+    return True, "Pushed updated snapshot to GitHub; Streamlit Cloud will redeploy shortly."
+
+
+def _run_refresh_and_push() -> None:
+    """Fetch all NSE & BSE deals, FII/DII flows, 30d pledges, clear quote caches, and push to GitHub."""
+    errors: list[str] = []
+    with st.spinner("Refreshing NSE & BSE data and pushing to GitHub..."):
+        flows_count, nse_deals_count, nse_errors = _fetch_nse_into_db()
+        errors.extend(nse_errors)
+
+        bse_deals_count, bse_err = _fetch_bse_into_db()
         if bse_err:
-            st.sidebar.error(f"BSE feed: {bse_err}")
-            st.sidebar.info(
-                "If BSE blocks automated requests, download the Bulk/Block CSV from "
-                "bseindia.com and upload it below with Exchange set to BSE."
-            )
-        else:
-            st.sidebar.success(f"Saved {bse_count} BSE deals.")
+            errors.append(f"BSE deals: {bse_err}")
 
+        bse_pledges_count, bse_p_err = _fetch_pledges_into_db("BSE", lookback_days=30)
+        if bse_p_err:
+            errors.append(f"BSE pledges: {bse_p_err}")
 
-def _run_pledges_fetch(exchange: str) -> None:
-    with st.spinner(f"Fetching {exchange} promoter pledge & unpledge disclosures..."):
-        count, err = _fetch_pledges_into_db(exchange, lookback_days=30)
-    if err:
-        st.sidebar.error(f"{exchange} pledges: {err}")
+        nse_pledges_count, nse_p_err = _fetch_pledges_into_db("NSE", lookback_days=30)
+        if nse_p_err:
+            errors.append(f"NSE pledges: {nse_p_err}")
+
+        _cached_nse_quotes.clear()
+        _cached_bse_quotes.clear()
+
+        push_ok, push_msg = _push_db_to_github()
+
+    st.sidebar.success(
+        f"Refreshed: {flows_count} FII/DII, {nse_deals_count} NSE & {bse_deals_count} BSE deals, "
+        f"{nse_pledges_count} NSE & {bse_pledges_count} BSE pledges."
+    )
+    if errors:
+        for err in errors:
+            st.sidebar.warning(err)
+    if push_ok:
+        st.sidebar.info(push_msg)
     else:
-        st.sidebar.success(f"Saved {count} {exchange} pledge/unpledge disclosures.")
+        st.sidebar.error(f"GitHub push failed: {push_msg}")
 
 
-def _render_sidebar(active_exchange: str) -> bool:
+def _render_sidebar(active_exchange: str, *, is_cloud: bool) -> bool:
+    if is_cloud:
+        return False
+
     st.sidebar.title("Market data controls")
 
     if st.sidebar.button(
-        f"Fetch {active_exchange} deals & flows",
-        icon=":material/sync:",
+        "Refresh data & push to Cloud",
+        icon=":material/cloud_upload:",
         type="primary",
         width="stretch",
-        key="fetch_active_btn",
+        key="refresh_and_push_btn",
+        help="Fetch latest NSE & BSE deals, FII/DII flows, 30d pledges, live prices, and push to GitHub.",
     ):
-        _run_exchange_fetch(active_exchange)
-
-    if st.sidebar.button(
-        f"Fetch {active_exchange} pledges (30d)",
-        icon=":material/sync:",
-        width="stretch",
-        key="fetch_active_pledges_btn",
-    ):
-        _run_pledges_fetch(active_exchange)
-
-    other_exchange = "BSE" if active_exchange == "NSE" else "NSE"
-    if st.sidebar.button(
-        f"Fetch {other_exchange} deals",
-        icon=":material/sync:",
-        width="stretch",
-        key="fetch_other_btn",
-    ):
-        _run_exchange_fetch(other_exchange)
-
-    if st.sidebar.button(
-        f"Fetch {other_exchange} pledges (30d)",
-        icon=":material/sync:",
-        width="stretch",
-        key="fetch_other_pledges_btn",
-    ):
-        _run_pledges_fetch(other_exchange)
-
-    if st.sidebar.button(
-        "Refresh live prices",
-        icon=":material/refresh:",
-        width="stretch",
-        key="refresh_prices_btn",
-        help="Clear the 60-second quote cache and fetch latest NSE/BSE prices.",
-    ):
-        _cached_nse_quotes.clear()
-        _cached_bse_quotes.clear()
-        st.rerun()
+        _run_refresh_and_push()
 
     use_demo = st.sidebar.toggle(
         "Preview with sample demo data",
@@ -355,11 +391,6 @@ def _render_sidebar(active_exchange: str) -> bool:
                 st.error(f"Could not parse CSV: {exc}")
 
     st.sidebar.divider()
-    st.sidebar.caption(
-        "**Data scope note:** Daily FII/DII cash totals reflect market-wide equity activity. "
-        "Stock-level views for NSE and BSE aggregate Bulk & Block Deals, with client names "
-        "heuristically grouped into Likely FII, Likely DII, and Other."
-    )
     return use_demo
 
 
@@ -1383,7 +1414,8 @@ def main() -> None:
             width="content",
         )
 
-    use_demo = _render_sidebar(exchange)
+    is_cloud = _is_cloud_environment()
+    use_demo = _render_sidebar(exchange, is_cloud=is_cloud)
     flows_df, deals_df, pledges_df, is_demo = _load_active_datasets(exchange, use_demo)
 
     if is_demo:
@@ -1394,11 +1426,13 @@ def main() -> None:
         )
 
     if flows_df.empty and deals_df.empty and pledges_df.empty:
-        st.info(
-            f"No {exchange} data is stored locally yet. Click **Fetch {exchange} deals & flows** "
-            f"or **Fetch {exchange} pledges (30d)** in the left sidebar, upload a CSV, or enable "
-            "**Preview with sample demo data**."
-        )
+        if is_cloud:
+            st.info(f"No {exchange} data snapshot is currently available.")
+        else:
+            st.info(
+                f"No {exchange} data is stored locally yet. Click **Refresh data & push to Cloud** "
+                "in the left sidebar, upload a CSV, or enable **Preview with sample demo data**."
+            )
         return
 
     filtered_deals = _apply_sidebar_filters(deals_df, exchange)

@@ -268,13 +268,26 @@ def test_quote_direction_symbols_and_attachment() -> None:
     assert demo_q["move"] != "" and "pct_change" in demo_q
 
 
-def test_streamlit_app_renders_nse_and_bse_demo_mode() -> None:
+def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch) -> None:
     from streamlit.testing.v1 import AppTest
 
     app_path = Path(__file__).resolve().parent.parent / "app.py"
+
+    # Cloud mode hides Market data controls (no refresh_and_push_btn or demo_mode_toggle)
+    monkeypatch.setenv("MARKETWALA_CLOUD_MODE", "1")
+    at_cloud = AppTest.from_file(str(app_path), default_timeout=15)
+    at_cloud.run()
+    assert not at_cloud.exception
+    sidebar_keys = {getattr(el, "key", None) for el in at_cloud.sidebar.button}
+    assert "refresh_and_push_btn" not in sidebar_keys
+
+    # Local hub mode shows the single Refresh data & push to Cloud button
+    monkeypatch.setenv("MARKETWALA_CLOUD_MODE", "0")
     at = AppTest.from_file(str(app_path), default_timeout=15)
     at.run()
     assert not at.exception
+    local_btn_keys = {getattr(el, "key", None) for el in at.sidebar.button}
+    assert "refresh_and_push_btn" in local_btn_keys
 
     # Demo mode on NSE view: 4 top KPIs + 4 pledge KPIs = 8 metrics
     at.sidebar.toggle(key="demo_mode_toggle").set_value(True).run()
