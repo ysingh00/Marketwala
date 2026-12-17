@@ -23,6 +23,7 @@ from analytics import (
     summarize_top_clients,
     summarize_top_stocks,
 )
+from auth import generate_temp_password
 from bse_client import (
     BseClient,
     BseFetchError,
@@ -46,9 +47,16 @@ from quotes import (
     fetch_nse_quotes,
 )
 from storage import (
+    authenticate_dashboard_user,
+    delete_dashboard_user,
+    has_active_dashboard_users,
+    list_dashboard_users,
     load_fii_dii_flows,
     load_large_deals,
     load_promoter_pledges,
+    reset_dashboard_user_password,
+    set_dashboard_user_active,
+    upsert_dashboard_user,
     upsert_fii_dii_flows,
     upsert_large_deals,
     upsert_promoter_pledges,
@@ -300,6 +308,20 @@ def _run_refresh_and_push() -> None:
 
 def _render_sidebar(active_exchange: str, *, is_cloud: bool) -> bool:
     if is_cloud:
+        auth_user = st.session_state.get("authenticated_user")
+        if auth_user:
+            st.sidebar.caption(
+                f"Signed in as **{auth_user.get('display_name') or auth_user['user_id']}** (`{auth_user['user_id']}`)"
+            )
+            if st.sidebar.button(
+                "Sign out",
+                icon=":material/logout:",
+                width="stretch",
+                key="cloud_logout_btn",
+            ):
+                st.session_state.pop("authenticated_user", None)
+                st.rerun()
+            st.sidebar.divider()
         return False
 
     st.sidebar.title("Market data controls")
@@ -363,6 +385,14 @@ def _render_sidebar(active_exchange: str, *, is_cloud: bool) -> bool:
                 st.success(f"Imported {count} {csv_exchange} {csv_deal_type} deal rows.")
             except Exception as exc:
                 st.error(f"Could not parse CSV: {exc}")
+
+    with st.sidebar.expander(
+        "User access (Admin)",
+        expanded=bool(st.session_state.get("last_provisioned_creds")),
+        icon=":material/admin_panel_settings:",
+        key="user_access_admin_expander",
+    ):
+        _render_users_admin_sidebar()
 
     st.sidebar.divider()
     return use_demo
@@ -1369,7 +1399,198 @@ def _render_pledges_tab(
         )
 
 
+def _render_login_gate() -> None:
+    """Render a centered login window on Cloud before showing any dashboard data."""
+    _, center_col, _ = st.columns([1, 1.35, 1])
+    with center_col:
+        with st.container(border=True):
+            st.title("Sign in to dashboard")
+            st.caption(
+                "Enter the user ID and password given by your administrator to access live NSE & BSE market insights."
+            )
+            if not has_active_dashboard_users():
+                st.warning(
+                    "No active user accounts are configured yet. Create a user login in the Local Hub "
+                    "User access (Admin) tab and push the database to Streamlit Cloud.",
+                    title="No active users configured",
+                )
+            with st.form("cloud_login_form", border=False):
+                login_id = st.text_input(
+                    "User ID",
+                    placeholder="Enter your user ID",
+                    autocomplete="username",
+                    key="login_user_id",
+                )
+                login_pw = st.text_input(
+                    "Password",
+                    type="password",
+                    placeholder="Enter your password",
+                    autocomplete="current-password",
+                    key="login_password",
+                )
+                submitted = st.form_submit_button(
+                    "Sign in",
+                    type="primary",
+                    icon=":material/login:",
+                    width="stretch",
+                )
+            if submitted:
+                user = authenticate_dashboard_user(login_id, login_pw)
+                if user is not None:
+                    st.session_state["authenticated_user"] = user
+                    st.session_state.pop("login_password", None)
+                    st.rerun()
+                st.error(
+                    "Invalid user ID or password, or the account is disabled.",
+                    title="Sign-in failed",
+                )
+
+
+def _render_users_admin_sidebar() -> None:
+    """Render compact user provisioning & management controls inside the Local Hub sidebar."""
+    if st.button(
+        "Push user accounts to Cloud",
+        icon=":material/cloud_upload:",
+        type="primary",
+        width="stretch",
+        key="push_users_to_cloud_btn",
+        help="Commit and push data/nse_dashboard.db (with updated logins) to GitHub so Streamlit Cloud updates.",
+    ):
+        with st.spinner("Pushing user accounts to GitHub & Cloud..."):
+            push_ok, push_msg = push_db_to_github(
+                commit_message="Update dashboard user accounts",
+                pushed_message="Pushed user accounts to GitHub; Streamlit Cloud will redeploy shortly.",
+            )
+        if push_ok:
+            st.success(push_msg)
+        else:
+            st.error(f"GitHub push failed: {push_msg}", title="Push failed")
+
+    creds = st.session_state.get("last_provisioned_creds")
+    if creds:
+        st.success(
+            f"Share credentials with {creds['display_name']}:",
+            title="Login ready to share",
+        )
+        st.code(
+            f"App URL: https://marketwala-ypvlb9anp5hzybhccfdlpy.streamlit.app/\n"
+            f"User ID: {creds['user_id']}\n"
+            f"Password: {creds['password']}",
+            language="text",
+        )
+        if st.button("Hide preview", key="clear_creds_preview_btn", width="stretch"):
+            st.session_state.pop("last_provisioned_creds", None)
+            st.rerun()
+
+    with st.form("admin_create_user_form", clear_on_submit=True, border=True):
+        st.caption("Create or update user login")
+        new_user_id = st.text_input(
+            "User ID",
+            placeholder="e.g. client01 or rahul",
+            key="admin_new_user_id",
+        )
+        new_display_name = st.text_input(
+            "Display name (optional)",
+            placeholder="e.g. Rahul Sharma",
+            key="admin_new_display_name",
+        )
+        new_password = st.text_input(
+            "Password (blank = random)",
+            type="password",
+            placeholder="Min 6 chars or leave blank",
+            key="admin_new_password",
+        )
+        create_submitted = st.form_submit_button(
+            "Create / update user",
+            type="primary",
+            icon=":material/person_add:",
+            width="stretch",
+        )
+    if create_submitted:
+        chosen_pw = new_password.strip() if new_password.strip() else generate_temp_password()
+        try:
+            saved_id = upsert_dashboard_user(
+                new_user_id,
+                chosen_pw,
+                display_name=new_display_name,
+            )
+        except ValueError as exc:
+            st.error(str(exc), title="Could not create user")
+        else:
+            st.session_state["last_provisioned_creds"] = {
+                "user_id": saved_id,
+                "display_name": new_display_name.strip() or saved_id,
+                "password": chosen_pw,
+            }
+            st.rerun()
+
+    users_df = list_dashboard_users()
+    st.caption(f"Configured users ({len(users_df)})")
+    if users_df.empty:
+        st.info("No user logins yet. Create one above, then click Push user accounts to Cloud.")
+    else:
+        users_view = pd.DataFrame(
+            {
+                "User ID": users_df["user_id"],
+                "Name": users_df["display_name"],
+                "Status": users_df["is_active"].map(lambda active: "Active" if active else "Disabled"),
+            }
+        )
+        st.dataframe(
+            users_view,
+            hide_index=True,
+            key="admin_users_df",
+            alt="Configured dashboard user accounts without password hashes",
+        )
+
+        user_ids = users_df["user_id"].tolist()
+        selected_uid = st.selectbox("Select user", options=user_ids, key="admin_manage_uid")
+        is_currently_active = bool(
+            users_df.loc[users_df["user_id"] == selected_uid, "is_active"].iloc[0]
+        )
+        reset_pw = st.text_input(
+            "New password (blank = random)",
+            type="password",
+            placeholder="Min 6 chars or blank",
+            key="admin_reset_pw",
+        )
+        if st.button("Reset password", icon=":material/key:", key="admin_reset_pw_btn", width="stretch"):
+            chosen_reset = reset_pw.strip() if reset_pw.strip() else generate_temp_password()
+            try:
+                if reset_dashboard_user_password(selected_uid, chosen_reset):
+                    st.session_state["last_provisioned_creds"] = {
+                        "user_id": selected_uid,
+                        "display_name": selected_uid,
+                        "password": chosen_reset,
+                    }
+                    st.rerun()
+            except ValueError as exc:
+                st.error(str(exc), title="Password reset failed")
+
+        col_toggle, col_del = st.columns(2)
+        with col_toggle:
+            toggle_label = "Disable" if is_currently_active else "Enable"
+            if st.button(toggle_label, key="admin_toggle_active_btn", width="stretch"):
+                set_dashboard_user_active(selected_uid, not is_currently_active)
+                st.rerun()
+        with col_del:
+            if st.button("Delete", icon=":material/delete:", key="admin_delete_uid_btn", width="stretch"):
+                delete_dashboard_user(selected_uid)
+                if (st.session_state.get("last_provisioned_creds") or {}).get("user_id") == selected_uid:
+                    st.session_state.pop("last_provisioned_creds", None)
+                st.rerun()
+
+    st.caption(
+        "Salted PBKDF2-SHA256 hashes are synced in data/nse_dashboard.db (public repo — use unique passwords)."
+    )
+
+
 def main() -> None:
+    is_cloud = _is_cloud_environment()
+    if is_cloud and not st.session_state.get("authenticated_user"):
+        _render_login_gate()
+        return
+
     with st.container(horizontal=True, vertical_alignment="center"):
         with st.container(gap=None):
             st.title("FII / DII most-traded shares dashboard")
@@ -1386,7 +1607,6 @@ def main() -> None:
             width="content",
         )
 
-    is_cloud = _is_cloud_environment()
     use_demo = _render_sidebar(exchange, is_cloud=is_cloud)
     flows_df, deals_df, pledges_df, is_demo = _load_active_datasets(exchange, use_demo)
 

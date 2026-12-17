@@ -80,13 +80,19 @@ def commit_and_push_to_github(
     return True, pushed_message
 
 
-def push_db_to_github(repo_dir: Path | None = None) -> tuple[bool, str]:
+def push_db_to_github(
+    repo_dir: Path | None = None,
+    *,
+    commit_message: str | None = None,
+    unchanged_message: str = "Database unchanged — GitHub & Streamlit Cloud are already up to date.",
+    pushed_message: str = "Pushed updated snapshot to GitHub; Streamlit Cloud will redeploy shortly.",
+) -> tuple[bool, str]:
     """Stage, commit, and push data/nse_dashboard.db to origin main."""
     return commit_and_push_to_github(
         pathspecs=["data/nse_dashboard.db"],
-        commit_message=f"Refresh market snapshot ({date.today().isoformat()})",
-        unchanged_message="Database unchanged — GitHub & Streamlit Cloud are already up to date.",
-        pushed_message="Pushed updated snapshot to GitHub; Streamlit Cloud will redeploy shortly.",
+        commit_message=commit_message or f"Refresh market snapshot ({date.today().isoformat()})",
+        unchanged_message=unchanged_message,
+        pushed_message=pushed_message,
         repo_dir=repo_dir,
     )
 

@@ -268,30 +268,67 @@ def test_quote_direction_symbols_and_attachment() -> None:
     assert demo_q["move"] != "" and "pct_change" in demo_q
 
 
-def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch) -> None:
+def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch, tmp_path: Path) -> None:
     from streamlit.testing.v1 import AppTest
+    import storage
 
     app_path = Path(__file__).resolve().parent.parent / "app.py"
+    test_db = tmp_path / "app_test.db"
+    monkeypatch.setattr(storage, "DEFAULT_DB_PATH", test_db)
 
-    # Cloud mode hides Market data controls and keeps only date range & deal type in sidebar
+    # Seed market snapshot + one test login in isolated test DB
+    flows_df, deals_df = generate_demo_data()
+    upsert_fii_dii_flows(flows_df.to_dict(orient="records"), db_path=test_db)
+    upsert_large_deals(deals_df.to_dict(orient="records"), db_path=test_db, exchange="NSE")
+    upsert_promoter_pledges(generate_nse_pledge_demo_data().to_dict(orient="records"), db_path=test_db, exchange="NSE")
+    storage.upsert_dashboard_user("Client01", "Secret@2026", display_name="Client One", db_path=test_db)
+
+    # Cloud mode requires login before rendering dashboard or sidebar filters
     monkeypatch.setenv("MARKETWALA_CLOUD_MODE", "1")
     at_cloud = AppTest.from_file(str(app_path), default_timeout=15)
     at_cloud.run()
     assert not at_cloud.exception
+    assert not at_cloud.metric
+    assert not at_cloud.tabs
+
+    # Wrong password shows Sign-in failed error
+    at_cloud.text_input(key="login_user_id").set_value("client01")
+    at_cloud.text_input(key="login_password").set_value("WrongPassword")
+    at_cloud.button[0].click().run()
+    assert not at_cloud.exception
+    assert at_cloud.error
+    assert not at_cloud.metric
+
+    # Valid credentials sign in, hide admin/local buttons, and expose Sign out
+    at_cloud.text_input(key="login_user_id").set_value("  CLIENT01  ")
+    at_cloud.text_input(key="login_password").set_value("Secret@2026")
+    at_cloud.button[0].click().run()
+    assert not at_cloud.exception
+    assert len(at_cloud.metric) == 8
+    assert len(at_cloud.tabs) == 4
     sidebar_keys = {getattr(el, "key", None) for el in at_cloud.sidebar.button}
     assert "refresh_and_push_btn" not in sidebar_keys
     assert "push_app_changes_btn" not in sidebar_keys
+    assert "cloud_logout_btn" in sidebar_keys
     assert not at_cloud.sidebar.text_input
     assert not at_cloud.sidebar.multiselect
 
-    # Local hub mode shows both Refresh data & push to Cloud and Push app changes to Cloud
+    # Sign out returns user to login window
+    at_cloud.sidebar.button(key="cloud_logout_btn").click().run()
+    assert not at_cloud.exception
+    assert not at_cloud.metric
+
+    # Local hub mode opens unlocked, keeps 4 main tabs, and puts User access (Admin) in sidebar
     monkeypatch.setenv("MARKETWALA_CLOUD_MODE", "0")
     at = AppTest.from_file(str(app_path), default_timeout=15)
     at.run()
     assert not at.exception
+    assert len(at.tabs) == 4
     local_btn_keys = {getattr(el, "key", None) for el in at.sidebar.button}
-    assert "refresh_and_push_btn" in local_btn_keys
-    assert "push_app_changes_btn" in local_btn_keys
+    assert {"refresh_and_push_btn", "push_app_changes_btn", "push_users_to_cloud_btn"}.issubset(local_btn_keys)
+    admin_users_tbl = at.sidebar.dataframe[0].value
+    assert list(admin_users_tbl["User ID"]) == ["client01"]
+    assert "password_hash" not in admin_users_tbl.columns
 
     # Demo mode on NSE view: 4 top KPIs + 4 pledge KPIs = 8 metrics; both date filters in sidebar
     at.sidebar.toggle(key="demo_mode_toggle").set_value(True).run()
@@ -301,10 +338,13 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch) -> None:
     nse_date_keys = {getattr(el, "key", None) for el in at.sidebar.date_input}
     assert {"nse_date_range", "nse_pledge_date_range"}.issubset(nse_date_keys)
 
+    def _main_dfs(app_test: AppTest):
+        return [df for df in app_test.dataframe if "User ID" not in df.value.columns]
+
     # Filter NSE Promoter pledges tab to Unpledge only
     at.get_by_key("nse_pledge_actions").set_value(["Unpledge"]).run()
     assert not at.exception
-    nse_pledge_tbl = at.dataframe[-1].value
+    nse_pledge_tbl = _main_dfs(at)[-1].value
     assert not nse_pledge_tbl.empty
     assert (nse_pledge_tbl["Action"] == "Unpledge").all()
     assert "Symbol" in nse_pledge_tbl.columns
@@ -316,38 +356,39 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch) -> None:
     assert "BSE" in at.metric[2].label
     bse_date_keys = {getattr(el, "key", None) for el in at.sidebar.date_input}
     assert {"bse_date_range", "bse_pledge_date_range"}.issubset(bse_date_keys)
-    assert "ISIN" in at.dataframe[-1].value.columns
+    assert "ISIN" in _main_dfs(at)[-1].value.columns
 
-    # Top 5 Bullish / Bearish cards = dataframe[0], dataframe[1]; stocks table = dataframe[2]; flows = dataframe[3]
-    assert 0 < len(at.dataframe[0].value) <= 5
-    assert (at.dataframe[0].value["Net (₹ Cr)"] > 0).all()
-    assert 0 < len(at.dataframe[1].value) <= 5
-    assert (at.dataframe[1].value["Net (₹ Cr)"] < 0).all()
+    # Top 5 Bullish / Bearish cards = main[0], main[1]; stocks table = main[2]; flows = main[3]
+    bse_dfs = _main_dfs(at)
+    assert 0 < len(bse_dfs[0].value) <= 5
+    assert (bse_dfs[0].value["Net (₹ Cr)"] > 0).all()
+    assert 0 < len(bse_dfs[1].value) <= 5
+    assert (bse_dfs[1].value["Net (₹ Cr)"] < 0).all()
 
-    total_bse_stocks = len(at.dataframe[2].value)
-    assert "Flow bias" in at.dataframe[2].value.columns
-    assert "LTP (₹)" in at.dataframe[2].value.columns
-    assert "Change (%)" in at.dataframe[2].value.columns
-    assert "Move" in at.dataframe[2].value.columns
-    assert set(at.dataframe[2].value["Move"]).issubset({"▲", "▼", "•", "—"})
-    assert "LTP (₹)" in at.dataframe[-1].value.columns
-    assert "Change (%)" in at.dataframe[-1].value.columns
-    assert "Move" in at.dataframe[-1].value.columns
+    total_bse_stocks = len(bse_dfs[2].value)
+    assert "Flow bias" in bse_dfs[2].value.columns
+    assert "LTP (₹)" in bse_dfs[2].value.columns
+    assert "Change (%)" in bse_dfs[2].value.columns
+    assert "Move" in bse_dfs[2].value.columns
+    assert set(bse_dfs[2].value["Move"]).issubset({"▲", "▼", "•", "—"})
+    assert "LTP (₹)" in bse_dfs[-1].value.columns
+    assert "Change (%)" in bse_dfs[-1].value.columns
+    assert "Move" in bse_dfs[-1].value.columns
     at.get_by_key("bse_stocks_tbl_bias").set_value([BIAS_BULLISH]).run()
     assert not at.exception
-    bullish_df = at.dataframe[2].value
+    bullish_df = _main_dfs(at)[2].value
     assert not bullish_df.empty
     assert (bullish_df["Flow bias"] == BIAS_BULLISH).all()
 
     at.get_by_key("bse_stocks_tbl_bias").set_value(list(at.get_by_key("bse_stocks_tbl_bias").options)).run()
     at.get_by_key("bse_stocks_tbl_inst").set_value("Has FII").run()
     assert not at.exception
-    filtered_bse_stocks = len(at.dataframe[2].value)
+    filtered_bse_stocks = len(_main_dfs(at)[2].value)
     assert 0 < filtered_bse_stocks < total_bse_stocks
 
     at.get_by_key("flows_tbl_cats").set_value(["FII/FPI"]).run()
     assert not at.exception
-    flows_tbl = at.dataframe[3].value
+    flows_tbl = _main_dfs(at)[3].value
     assert (flows_tbl["Category"] == "FII/FPI").all()
 
 
@@ -399,6 +440,54 @@ def test_git_push_helpers_isolate_app_and_db_changes(tmp_path: Path, monkeypatch
     assert "Update dashboard app" in _git(work, "log", "-1", "--pretty=%s")
     assert ("push", "origin", "main") in remote_calls
 
+
+def test_auth_hashing_and_user_crud(tmp_path: Path) -> None:
+    from auth import generate_temp_password, hash_password, verify_password
+    from storage import (
+        authenticate_dashboard_user,
+        delete_dashboard_user,
+        has_active_dashboard_users,
+        list_dashboard_users,
+        reset_dashboard_user_password,
+        set_dashboard_user_active,
+        upsert_dashboard_user,
+    )
+
+    pw = generate_temp_password()
+    assert len(pw) >= 8
+    stored = hash_password(pw)
+    assert stored.startswith("pbkdf2_sha256$")
+    assert pw not in stored
+    assert verify_password(pw, stored)
+    assert not verify_password("wrong-password", stored)
+
+    db_path = tmp_path / "users.db"
+    assert not has_active_dashboard_users(db_path)
+
+    uid = upsert_dashboard_user("  Rahul.Sharma  ", "StrongPass#2026", display_name="Rahul", db_path=db_path)
+    assert uid == "rahul.sharma"
+    assert has_active_dashboard_users(db_path)
+
+    profile = authenticate_dashboard_user("RAHUL.SHARMA", "StrongPass#2026", db_path=db_path)
+    assert profile == {"user_id": "rahul.sharma", "display_name": "Rahul"}
+    assert authenticate_dashboard_user("rahul.sharma", "WrongPass", db_path=db_path) is None
+
+    users_df = list_dashboard_users(db_path)
+    assert list(users_df.columns) == ["user_id", "display_name", "is_active", "created_at", "updated_at"]
+    assert "password_hash" not in users_df.columns
+
+    assert set_dashboard_user_active("rahul.sharma", False, db_path=db_path)
+    assert not has_active_dashboard_users(db_path)
+    assert authenticate_dashboard_user("rahul.sharma", "StrongPass#2026", db_path=db_path) is None
+
+    assert set_dashboard_user_active("rahul.sharma", True, db_path=db_path)
+    assert reset_dashboard_user_password("rahul.sharma", "NewPass#9999", db_path=db_path)
+    assert authenticate_dashboard_user("rahul.sharma", "StrongPass#2026", db_path=db_path) is None
+    assert authenticate_dashboard_user("rahul.sharma", "NewPass#9999", db_path=db_path) is not None
+
+    assert delete_dashboard_user("rahul.sharma", db_path=db_path)
+    assert list_dashboard_users(db_path).empty
+
     # Now push DB snapshot separately
     remote_calls.clear()
     ok_db, _ = push_db_to_github(repo_dir=work)
@@ -406,3 +495,51 @@ def test_git_push_helpers_isolate_app_and_db_changes(tmp_path: Path, monkeypatch
     assert _git(work, "status", "--porcelain") == ""
     assert "Refresh market snapshot" in _git(work, "log", "-1", "--pretty=%s")
     assert ("push", "origin", "main") in remote_calls
+
+
+def test_auth_hashing_and_user_crud(tmp_path: Path) -> None:
+    from auth import generate_temp_password, hash_password, verify_password
+    from storage import (
+        authenticate_dashboard_user,
+        delete_dashboard_user,
+        has_active_dashboard_users,
+        list_dashboard_users,
+        reset_dashboard_user_password,
+        set_dashboard_user_active,
+        upsert_dashboard_user,
+    )
+
+    pw = generate_temp_password()
+    assert len(pw) >= 8
+    stored = hash_password(pw)
+    assert stored.startswith("pbkdf2_sha256$")
+    assert pw not in stored
+    assert verify_password(pw, stored)
+    assert not verify_password("wrong-password", stored)
+
+    db_path = tmp_path / "users.db"
+    assert not has_active_dashboard_users(db_path)
+
+    uid = upsert_dashboard_user("  Rahul.Sharma  ", "StrongPass#2026", display_name="Rahul", db_path=db_path)
+    assert uid == "rahul.sharma"
+    assert has_active_dashboard_users(db_path)
+
+    profile = authenticate_dashboard_user("RAHUL.SHARMA", "StrongPass#2026", db_path=db_path)
+    assert profile == {"user_id": "rahul.sharma", "display_name": "Rahul"}
+    assert authenticate_dashboard_user("rahul.sharma", "WrongPass", db_path=db_path) is None
+
+    users_df = list_dashboard_users(db_path)
+    assert list(users_df.columns) == ["user_id", "display_name", "is_active", "created_at", "updated_at"]
+    assert "password_hash" not in users_df.columns
+
+    assert set_dashboard_user_active("rahul.sharma", False, db_path=db_path)
+    assert not has_active_dashboard_users(db_path)
+    assert authenticate_dashboard_user("rahul.sharma", "StrongPass#2026", db_path=db_path) is None
+
+    assert set_dashboard_user_active("rahul.sharma", True, db_path=db_path)
+    assert reset_dashboard_user_password("rahul.sharma", "NewPass#9999", db_path=db_path)
+    assert authenticate_dashboard_user("rahul.sharma", "StrongPass#2026", db_path=db_path) is None
+    assert authenticate_dashboard_user("rahul.sharma", "NewPass#9999", db_path=db_path) is not None
+
+    assert delete_dashboard_user("rahul.sharma", db_path=db_path)
+    assert list_dashboard_users(db_path).empty
