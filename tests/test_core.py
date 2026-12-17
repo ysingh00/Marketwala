@@ -1,0 +1,330 @@
+"""Unit tests for NSE & BSE parsing, investor classification, SQLite storage, and UI."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from analytics import (
+    BIAS_BEARISH,
+    BIAS_BULLISH,
+    BIAS_CHURN,
+    BIAS_MIXED_INST_BUY,
+    GROUP_DII,
+    GROUP_FII,
+    GROUP_OTHER,
+    classify_flow_bias,
+    classify_investor,
+    summarize_top_stocks,
+)
+from bse_client import (
+    _extract_bse_deal_rows,
+    _extract_bse_json_rows,
+    _extract_bse_pledge_rows,
+    generate_bse_demo_data,
+    generate_pledge_demo_data,
+    normalize_pledge_action,
+    parse_bse_deals_csv,
+)
+from nse_client import (
+    _extract_nse_pledge_rows,
+    generate_demo_data,
+    generate_nse_pledge_demo_data,
+    normalize_nse_pledge_action,
+    parse_nse_deals_csv,
+)
+from quotes import attach_quotes_columns, build_demo_quotes, direction_symbol
+from storage import (
+    load_fii_dii_flows,
+    load_large_deals,
+    load_promoter_pledges,
+    upsert_fii_dii_flows,
+    upsert_large_deals,
+    upsert_promoter_pledges,
+)
+
+
+def test_investor_classification() -> None:
+    assert classify_investor("MORGAN STANLEY ASIA SINGAPORE PTE") == GROUP_FII
+    assert classify_investor("HDFC MUTUAL FUND") == GROUP_DII
+    assert classify_investor("GRAVITON RESEARCH CAPITAL LLP") == GROUP_OTHER
+
+
+def test_flow_bias_classification() -> None:
+    assert classify_flow_bias(236.0, 236.0, 236.0, 0.0) == (BIAS_BULLISH, 100.0)
+    assert classify_flow_bias(100.0, -80.0, -80.0, 0.0) == (BIAS_BEARISH, -80.0)
+    assert classify_flow_bias(500.0, -5.0, 0.0, 0.0) == (BIAS_CHURN, -1.0)
+    assert classify_flow_bias(5000.0, -250.0, 0.0, 2500.0) == (BIAS_MIXED_INST_BUY, -5.0)
+
+
+def test_csv_parser_and_sqlite_roundtrip(tmp_path: Path) -> None:
+    csv_bytes = (
+        b"Date,Symbol,Security Name,Client Name,Buy/Sell,Quantity Traded,Trade Price / Wght. Avg. Price\n"
+        b"16-Dec-2026,HDFCBANK,HDFC Bank Ltd,SBI MUTUAL FUND,BUY,1000000,1750.00\n"
+        b"16-Dec-2026,HDFCBANK,HDFC Bank Ltd,GOLDMAN SACHS SINGAPORE PTE,SELL,500000,1748.00\n"
+    )
+    rows = parse_nse_deals_csv(csv_bytes, deal_type="BULK")
+    assert len(rows) == 2
+    assert rows[0]["symbol"] == "HDFCBANK"
+    assert rows[0]["value_cr"] == 175.0
+
+    db_path = tmp_path / "test.db"
+    assert upsert_large_deals(rows, db_path=db_path, exchange="NSE") == 2
+    loaded = load_large_deals(db_path=db_path, exchange="NSE")
+    assert len(loaded) == 2
+
+    top_stocks = summarize_top_stocks(loaded)
+    assert top_stocks.iloc[0]["symbol"] == "HDFCBANK"
+    assert top_stocks.iloc[0]["net_value_cr"] == round(175.0 - 87.4, 2)
+
+
+def test_bse_csv_html_and_sqlite_roundtrip(tmp_path: Path) -> None:
+    bse_csv = (
+        b"Deal Date,Security Code,Security Name,Client Name,Deal Type,Quantity,Price\n"
+        b"16/12/2026,500325,RELIANCE,GOLDMAN SACHS SINGAPORE PTE,B,1000000,1285.00\n"
+        b"16/12/2026,500180,HDFCBANK,SBI MUTUAL FUND,S,500000,1740.00\n"
+    )
+    rows = parse_bse_deals_csv(bse_csv, deal_type="BULK")
+    assert len(rows) == 2
+    assert rows[0]["security_code"] == "500325"
+    assert rows[0]["buy_sell"] == "BUY"
+    assert rows[1]["buy_sell"] == "SELL"
+
+    db_path = tmp_path / "bse.db"
+    assert upsert_large_deals(rows, db_path=db_path, exchange="BSE") == 2
+    loaded_bse = load_large_deals(db_path=db_path, exchange="BSE")
+    assert len(loaded_bse) == 2
+    assert load_large_deals(db_path=db_path, exchange="NSE").empty
+
+    html = """
+    <table>
+      <tr><th>Deal Date</th><th>Security Code</th><th>Security Name</th><th>Client Name</th><th>Deal Type</th><th>Quantity</th><th>Price</th></tr>
+      <tr><td>16-Dec-2026</td><td>532540</td><td>TCS</td><td>HDFC MUTUAL FUND</td><td>B</td><td>100000</td><td>4180.00</td></tr>
+    </table>
+    """
+    parsed_html = _extract_bse_deal_rows(html, deal_type="BLOCK")
+    assert len(parsed_html) == 1
+    assert parsed_html[0]["symbol"] == "TCS"
+    assert parsed_html[0]["deal_type"] == "BLOCK"
+
+    json_payload = {
+        "Table": [
+            {
+                "DEAL_DATE": "16/12/2026",
+                "SCRIP_CODE": 506390,
+                "ScripName": "SUDARCOLOR",
+                "CLIENT_NAME": "SUDARSHAN SWITZERLAND HLD1 AG",
+                "TRANSACTION_TYPE": "S",
+                "QUANTITY": 1927000.0,
+                "PRICE": 363.05,
+            }
+        ]
+    }
+    parsed_json = _extract_bse_json_rows(json_payload, deal_type="BLOCK")
+    assert len(parsed_json) == 1
+    assert parsed_json[0]["security_code"] == "506390"
+    assert parsed_json[0]["symbol"] == "SUDARCOLOR"
+    assert parsed_json[0]["buy_sell"] == "SELL"
+
+
+def test_demo_data_and_flows_roundtrip(tmp_path: Path) -> None:
+    flows_df, deals_df = generate_demo_data()
+    bse_deals_df = generate_bse_demo_data()
+    assert not flows_df.empty
+    assert not deals_df.empty
+    assert not bse_deals_df.empty
+
+    db_path = tmp_path / "flows.db"
+    records = flows_df.assign(trade_date=flows_df["trade_date"].astype(str)).to_dict("records")
+    written = upsert_fii_dii_flows(records, db_path=db_path)
+    assert written == len(records)
+    loaded = load_fii_dii_flows(db_path=db_path)
+    assert len(loaded) == len(records)
+
+
+def test_bse_pledge_parser_and_sqlite_roundtrip(tmp_path: Path) -> None:
+    from datetime import date
+
+    assert normalize_pledge_action("Pledge Creation") == "Pledge"
+    assert normalize_pledge_action("Margin pledge release") == "Unpledge"
+    assert normalize_pledge_action("Pledge Invocation") == "Invocation"
+
+    payload = {
+        "Table": [
+            {
+                "RTAReg31_Id": 9001,
+                "Com_Name": "MARKOLINES PAVEMENT TECHNOLOGIES LIMITED EQ",
+                "Pro_ISIN": "INE0FW001016",
+                "Prom_Name": "SANJAY BHANUDAS PATIL",
+                "Trans_Type": "Pledge Creation",
+                "DATE_Trans": "2026-12-16T00:00:00",
+                "created_date": "2026-12-17T13:20:31",
+                "QTY_Trans": 700000,
+                "Per_EncShare": 3.15,
+                "Per_PostPledge": 5.45,
+                "name_entity_favor_shares_encumbered": "LENDER A",
+                "reason_for_encumbrance": None,
+            },
+            {
+                "RTAReg31_Id": 9002,
+                "Com_Name": "SOLARA ACTIVE PHARMA SCIENCES LIMITED EQ",
+                "Pro_ISIN": "INE624Z01016",
+                "Prom_Name": "PRONOMZ VENTURES LLP",
+                "Trans_Type": "Pledge Release",
+                "DATE_Trans": "2026-12-16T00:00:00",
+                "created_date": "2026-12-17T13:20:31",
+                "QTY_Trans": 300000,
+                "Per_EncShare": 0.62,
+                "Per_PostPledge": 3.93,
+                "name_entity_favor_shares_encumbered": None,
+                "reason_for_encumbrance": None,
+            },
+        ]
+    }
+    rows = _extract_bse_pledge_rows(
+        payload, lookback_days=30, reference_date=date(2026, 12, 17)
+    )
+    assert len(rows) == 2
+    assert rows[0]["action_type"] == "Pledge"
+    assert rows[1]["action_type"] == "Unpledge"
+
+    db_path = tmp_path / "pledges.db"
+    assert upsert_promoter_pledges(rows, db_path=db_path, exchange="BSE") == 2
+    loaded = load_promoter_pledges(db_path=db_path, exchange="BSE")
+    assert len(loaded) == 2
+    assert load_promoter_pledges(db_path=db_path, exchange="NSE").empty
+    assert not generate_pledge_demo_data().empty
+
+
+def test_nse_pledge_parser_and_sqlite_isolation(tmp_path: Path) -> None:
+    assert normalize_nse_pledge_action("Creation") == "Pledge"
+    assert normalize_nse_pledge_action("Release") == "Unpledge"
+    assert normalize_nse_pledge_action("Invocation") == "Invocation"
+
+    payload = {
+        "data": [
+            {
+                "seqId": "43808",
+                "symbol": "MOSCHIP",
+                "companyName": "Moschip Technologies Limited",
+                "promoterName": "Mayuka Holdings Pvt Ltd",
+                "eventDetailsType": "Creation",
+                "eventDetailsTypeEncumb": "Pledge",
+                "eventDetailsFromDate": "12-Oct-2026",
+                "eventDetailsToDate": "12-Oct-2026",
+                "broadcastdate": "08-Dec-2026 11:11:35",
+                "eventDetailsHolding": "25780011",
+                "eventDetailsPerc": "13.21",
+                "postEventHoldingPerc": "13.21",
+                "eventDetailsEntity": "Infina Finance Private Ltd",
+            },
+            {
+                "seqId": "43809",
+                "symbol": "RAMCOCEM",
+                "companyName": "The Ramco Cements Limited",
+                "promoterName": "M/s. Rajapalayam Mills Limited",
+                "eventDetailsType": "Release",
+                "eventDetailsTypeEncumb": "Pledge",
+                "eventDetailsFromDate": "10-Nov-2026",
+                "eventDetailsToDate": "10-Nov-2026",
+                "broadcastdate": "08-Dec-2026 11:06:41",
+                "eventDetailsHolding": "1500000",
+                "eventDetailsPerc": "0.63",
+                "postEventHoldingPerc": "18.40",
+                "eventDetailsEntity": "Axis Trustee",
+            },
+        ]
+    }
+    rows = _extract_nse_pledge_rows(payload)
+    assert len(rows) == 2
+    assert rows[0]["action_type"] == "Pledge"
+    assert rows[1]["action_type"] == "Unpledge"
+
+    db_path = tmp_path / "nse_pledges.db"
+    assert upsert_promoter_pledges(rows, db_path=db_path, exchange="NSE") == 2
+    loaded_nse = load_promoter_pledges(db_path=db_path, exchange="NSE")
+    assert len(loaded_nse) == 2
+    assert load_promoter_pledges(db_path=db_path, exchange="BSE").empty
+    assert not generate_nse_pledge_demo_data().empty
+
+
+def test_quote_direction_symbols_and_attachment() -> None:
+    import pandas as pd
+
+    assert direction_symbol(12.5) == "▲"
+    assert direction_symbol(-3.1) == "▼"
+    assert direction_symbol(0.0) == "•"
+    assert direction_symbol(None) == "—"
+
+    df = pd.DataFrame({"symbol": ["APLAPOLLO", "UNKNOWN"]})
+    quotes = {"APLAPOLLO": {"ltp": 1670.0, "change": 80.3, "pct_change": 5.05, "move": "▲"}}
+    enriched = attach_quotes_columns(df, "symbol", quotes)
+    assert enriched.loc[0, "ltp"] == 1670.0
+    assert enriched.loc[0, "pct_change"] == 5.05
+    assert enriched.loc[0, "move"] == "▲"
+    assert pd.isna(enriched.loc[1, "ltp"])
+    assert pd.isna(enriched.loc[1, "pct_change"])
+    assert enriched.loc[1, "move"] == "—"
+    demo_q = build_demo_quotes(["APLAPOLLO"])["APLAPOLLO"]
+    assert demo_q["move"] != "" and "pct_change" in demo_q
+
+
+def test_streamlit_app_renders_nse_and_bse_demo_mode() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=15)
+    at.run()
+    assert not at.exception
+
+    # Demo mode on NSE view: 4 top KPIs + 4 pledge KPIs = 8 metrics
+    at.sidebar.toggle(key="demo_mode_toggle").set_value(True).run()
+    assert not at.exception
+    assert len(at.metric) == 8
+    assert "NSE" in at.metric[2].label
+
+    # Filter NSE Promoter pledges tab to Unpledge only
+    at.get_by_key("nse_pledge_actions").set_value(["Unpledge"]).run()
+    assert not at.exception
+    nse_pledge_tbl = at.dataframe[-1].value
+    assert not nse_pledge_tbl.empty
+    assert (nse_pledge_tbl["Action"] == "Unpledge").all()
+    assert "Symbol" in nse_pledge_tbl.columns
+
+    # Switch exchange to BSE via segmented_control: BSE KPI at metric[2] & BSE pledges
+    at.get_by_key("selected_exchange").set_value("BSE").run()
+    assert not at.exception
+    assert len(at.metric) == 8
+    assert "BSE" in at.metric[2].label
+    assert "ISIN" in at.dataframe[-1].value.columns
+
+    # Top 5 Bullish / Bearish cards = dataframe[0], dataframe[1]; stocks table = dataframe[2]; flows = dataframe[3]
+    assert 0 < len(at.dataframe[0].value) <= 5
+    assert (at.dataframe[0].value["Net (₹ Cr)"] > 0).all()
+    assert 0 < len(at.dataframe[1].value) <= 5
+    assert (at.dataframe[1].value["Net (₹ Cr)"] < 0).all()
+
+    total_bse_stocks = len(at.dataframe[2].value)
+    assert "Flow bias" in at.dataframe[2].value.columns
+    assert "LTP (₹)" in at.dataframe[2].value.columns
+    assert "Change (%)" in at.dataframe[2].value.columns
+    assert "Move" in at.dataframe[2].value.columns
+    assert set(at.dataframe[2].value["Move"]).issubset({"▲", "▼", "•", "—"})
+    assert "LTP (₹)" in at.dataframe[-1].value.columns
+    assert "Change (%)" in at.dataframe[-1].value.columns
+    assert "Move" in at.dataframe[-1].value.columns
+    at.get_by_key("bse_stocks_tbl_bias").set_value([BIAS_BULLISH]).run()
+    assert not at.exception
+    bullish_df = at.dataframe[2].value
+    assert not bullish_df.empty
+    assert (bullish_df["Flow bias"] == BIAS_BULLISH).all()
+
+    at.get_by_key("bse_stocks_tbl_bias").set_value(list(at.get_by_key("bse_stocks_tbl_bias").options)).run()
+    at.get_by_key("bse_stocks_tbl_inst").set_value("Has FII").run()
+    assert not at.exception
+    filtered_bse_stocks = len(at.dataframe[2].value)
+    assert 0 < filtered_bse_stocks < total_bse_stocks
+
+    at.get_by_key("flows_tbl_cats").set_value(["FII/FPI"]).run()
+    assert not at.exception
+    flows_tbl = at.dataframe[3].value
+    assert (flows_tbl["Category"] == "FII/FPI").all()
