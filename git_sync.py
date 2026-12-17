@@ -66,10 +66,17 @@ def commit_and_push_to_github(
         )
         if not committed and ahead_count == 0:
             return True, unchanged_message
-        rebase_res = _run_git("pull", "--rebase", "--autostash", "origin", "main")
-        if rebase_res.returncode != 0:
-            _run_git("rebase", "--abort")
-            return False, rebase_res.stderr.strip() or rebase_res.stdout.strip() or "git pull --rebase failed."
+        behind_res = _run_git("rev-list", "--count", "HEAD..origin/main")
+        behind_count = (
+            int(behind_res.stdout.strip())
+            if behind_res.returncode == 0 and behind_res.stdout.strip().isdigit()
+            else 0
+        )
+        if behind_count > 0:
+            rebase_res = _run_git("pull", "--rebase", "--autostash", "origin", "main")
+            if rebase_res.returncode != 0:
+                _run_git("rebase", "--abort")
+                return False, rebase_res.stderr.strip() or rebase_res.stdout.strip() or "git pull --rebase failed."
     elif not committed:
         return True, unchanged_message
 

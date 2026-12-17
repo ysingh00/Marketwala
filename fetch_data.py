@@ -6,11 +6,12 @@ import argparse
 import sys
 
 from bse_client import BseClient, BseFetchError
+from git_sync import push_db_to_github
 from nse_client import NseClient, NseFetchError
 from storage import upsert_fii_dii_flows, upsert_large_deals, upsert_promoter_pledges
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Fetch latest NSE and BSE institutional deals & promoter pledge disclosures."
     )
@@ -26,7 +27,12 @@ def main() -> int:
         default=30,
         help="Lookback window in days for promoter pledge/unpledge disclosures (default: 30).",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--push-db",
+        action="store_true",
+        help="Commit and push data/nse_dashboard.db to GitHub after fetching.",
+    )
+    args = parser.parse_args(argv)
     exit_code = 0
 
     if args.exchange in ("all", "nse"):
@@ -76,6 +82,13 @@ def main() -> int:
             )
         except NseFetchError as exc:
             print(f"[ERROR] NSE promoter pledges fetch failed: {exc}", file=sys.stderr)
+            exit_code = 1
+
+    if args.push_db:
+        push_ok, push_msg = push_db_to_github()
+        print(f"Cloud push: {push_msg}")
+        if not push_ok:
+            print(f"[ERROR] Cloud push failed: {push_msg}", file=sys.stderr)
             exit_code = 1
 
     return exit_code

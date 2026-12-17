@@ -425,7 +425,7 @@ def test_git_push_helpers_isolate_app_and_db_changes(tmp_path: Path, monkeypatch
         git_sub = cmd[1] if len(cmd) > 1 else ""
         if git_sub in {"fetch", "pull", "push", "rev-list"}:
             remote_calls.append(tuple(cmd[1:]))
-            stdout = "1" if git_sub == "rev-list" else ""
+            stdout = "0" if git_sub == "rev-list" else ""
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
         return orig_run(cmd, *args, **kwargs)
 
@@ -439,54 +439,7 @@ def test_git_push_helpers_isolate_app_and_db_changes(tmp_path: Path, monkeypatch
     assert "data/nse_dashboard.db" in _git(work, "status", "--porcelain")
     assert "Update dashboard app" in _git(work, "log", "-1", "--pretty=%s")
     assert ("push", "origin", "main") in remote_calls
-
-
-def test_auth_hashing_and_user_crud(tmp_path: Path) -> None:
-    from auth import generate_temp_password, hash_password, verify_password
-    from storage import (
-        authenticate_dashboard_user,
-        delete_dashboard_user,
-        has_active_dashboard_users,
-        list_dashboard_users,
-        reset_dashboard_user_password,
-        set_dashboard_user_active,
-        upsert_dashboard_user,
-    )
-
-    pw = generate_temp_password()
-    assert len(pw) >= 8
-    stored = hash_password(pw)
-    assert stored.startswith("pbkdf2_sha256$")
-    assert pw not in stored
-    assert verify_password(pw, stored)
-    assert not verify_password("wrong-password", stored)
-
-    db_path = tmp_path / "users.db"
-    assert not has_active_dashboard_users(db_path)
-
-    uid = upsert_dashboard_user("  Rahul.Sharma  ", "StrongPass#2026", display_name="Rahul", db_path=db_path)
-    assert uid == "rahul.sharma"
-    assert has_active_dashboard_users(db_path)
-
-    profile = authenticate_dashboard_user("RAHUL.SHARMA", "StrongPass#2026", db_path=db_path)
-    assert profile == {"user_id": "rahul.sharma", "display_name": "Rahul"}
-    assert authenticate_dashboard_user("rahul.sharma", "WrongPass", db_path=db_path) is None
-
-    users_df = list_dashboard_users(db_path)
-    assert list(users_df.columns) == ["user_id", "display_name", "is_active", "created_at", "updated_at"]
-    assert "password_hash" not in users_df.columns
-
-    assert set_dashboard_user_active("rahul.sharma", False, db_path=db_path)
-    assert not has_active_dashboard_users(db_path)
-    assert authenticate_dashboard_user("rahul.sharma", "StrongPass#2026", db_path=db_path) is None
-
-    assert set_dashboard_user_active("rahul.sharma", True, db_path=db_path)
-    assert reset_dashboard_user_password("rahul.sharma", "NewPass#9999", db_path=db_path)
-    assert authenticate_dashboard_user("rahul.sharma", "StrongPass#2026", db_path=db_path) is None
-    assert authenticate_dashboard_user("rahul.sharma", "NewPass#9999", db_path=db_path) is not None
-
-    assert delete_dashboard_user("rahul.sharma", db_path=db_path)
-    assert list_dashboard_users(db_path).empty
+    assert not any(call[0] == "pull" for call in remote_calls)
 
     # Now push DB snapshot separately
     remote_calls.clear()
@@ -495,6 +448,21 @@ def test_auth_hashing_and_user_crud(tmp_path: Path) -> None:
     assert _git(work, "status", "--porcelain") == ""
     assert "Refresh market snapshot" in _git(work, "log", "-1", "--pretty=%s")
     assert ("push", "origin", "main") in remote_calls
+
+
+def test_fetch_data_push_db_flag(monkeypatch) -> None:
+    import fetch_data
+
+    pushed_calls: list[bool] = []
+    monkeypatch.setattr(fetch_data, "push_db_to_github", lambda: (pushed_calls.append(True) or True, "Pushed ok"))
+    monkeypatch.setattr(fetch_data.NseClient, "fetch_fii_dii_flows", lambda self: [])
+    monkeypatch.setattr(fetch_data.NseClient, "fetch_large_deals", lambda self: [])
+    monkeypatch.setattr(fetch_data.NseClient, "fetch_promoter_pledges", lambda self, lookback_days=30: [])
+    monkeypatch.setattr(fetch_data.BseClient, "fetch_large_deals", lambda self: [])
+    monkeypatch.setattr(fetch_data.BseClient, "fetch_promoter_pledges", lambda self, lookback_days=30: [])
+
+    assert fetch_data.main(["--push-db"]) == 0
+    assert pushed_calls == [True]
 
 
 def test_auth_hashing_and_user_crud(tmp_path: Path) -> None:
