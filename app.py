@@ -417,7 +417,7 @@ def _apply_sidebar_filters(deals_df: pd.DataFrame, exchange: str) -> pd.DataFram
     min_date = enriched["trade_date"].min()
     max_date = enriched["trade_date"].max()
 
-    st.sidebar.subheader(f"{exchange} deal filters")
+    st.sidebar.subheader(f"{exchange} filters")
     date_range = st.sidebar.date_input(
         "Trade date range",
         value=(min_date, max_date),
@@ -425,30 +425,14 @@ def _apply_sidebar_filters(deals_df: pd.DataFrame, exchange: str) -> pd.DataFram
         max_value=max_date,
         key=f"{exchange.lower()}_date_range",
     )
-    deal_types = st.sidebar.multiselect(
+    avail_deal_types = sorted(enriched["deal_type"].unique().tolist())
+    deal_types = st.sidebar.pills(
         "Deal type",
-        options=sorted(enriched["deal_type"].unique().tolist()),
-        default=sorted(enriched["deal_type"].unique().tolist()),
+        options=avail_deal_types,
+        default=avail_deal_types,
+        selection_mode="multi",
         key=f"{exchange.lower()}_deal_types",
     )
-    investor_groups = st.sidebar.multiselect(
-        "Investor group (heuristic)",
-        options=[GROUP_FII, GROUP_DII, GROUP_OTHER],
-        default=[GROUP_FII, GROUP_DII, GROUP_OTHER],
-        key=f"{exchange.lower()}_investor_groups",
-    )
-    sides = st.sidebar.multiselect(
-        "Side",
-        options=["BUY", "SELL"],
-        default=["BUY", "SELL"],
-        key=f"{exchange.lower()}_sides",
-    )
-    placeholder = "e.g. HDFCBANK or MORGAN" if exchange == "NSE" else "e.g. 500325 or SUDARCOLOR"
-    query = st.sidebar.text_input(
-        f"Search {exchange} symbol or client",
-        placeholder=placeholder,
-        key=f"{exchange.lower()}_search_query",
-    ).strip().upper()
 
     if isinstance(date_range, tuple) and len(date_range) == 2:
         start_dt, end_dt = date_range
@@ -458,21 +442,8 @@ def _apply_sidebar_filters(deals_df: pd.DataFrame, exchange: str) -> pd.DataFram
     mask = (
         (enriched["trade_date"] >= start_dt)
         & (enriched["trade_date"] <= end_dt)
-        & (enriched["deal_type"].isin(deal_types))
-        & (enriched["investor_group"].isin(investor_groups))
-        & (enriched["buy_sell"].isin(sides))
+        & (enriched["deal_type"].isin(list(deal_types)))
     )
-    if query:
-        sec_code_match = (
-            enriched["security_code"].astype(str).str.upper().str.contains(query, na=False)
-            if "security_code" in enriched.columns
-            else False
-        )
-        mask &= (
-            enriched["symbol"].str.upper().str.contains(query, na=False)
-            | enriched["client_name"].str.upper().str.contains(query, na=False)
-            | sec_code_match
-        )
     return enriched.loc[mask].copy()
 
 

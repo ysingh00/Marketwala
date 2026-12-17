@@ -273,13 +273,15 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch) -> None:
 
     app_path = Path(__file__).resolve().parent.parent / "app.py"
 
-    # Cloud mode hides Market data controls (no refresh_and_push_btn or demo_mode_toggle)
+    # Cloud mode hides Market data controls and keeps only date range & deal type in sidebar
     monkeypatch.setenv("MARKETWALA_CLOUD_MODE", "1")
     at_cloud = AppTest.from_file(str(app_path), default_timeout=15)
     at_cloud.run()
     assert not at_cloud.exception
     sidebar_keys = {getattr(el, "key", None) for el in at_cloud.sidebar.button}
     assert "refresh_and_push_btn" not in sidebar_keys
+    assert not at_cloud.sidebar.text_input
+    assert not at_cloud.sidebar.multiselect
 
     # Local hub mode shows the single Refresh data & push to Cloud button
     monkeypatch.setenv("MARKETWALA_CLOUD_MODE", "0")
