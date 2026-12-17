@@ -380,8 +380,9 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch, tmp_path: Path
     assert set(bse_dfs[2].value["Move"]).issubset({"▲", "▼", "•", "—"})
 
     watchlist_tbl = bse_dfs[3].value
-    assert "Deal VWAP (₹)" in watchlist_tbl.columns
-    assert "Pledge (30d)" in watchlist_tbl.columns
+    assert "Key Buyers / Flow Note" in watchlist_tbl.columns
+    for hidden_col in ("Deal VWAP (₹)", "vs Deal (%)", "Net flow (₹ Cr)", "Inst. net (₹ Cr)", "Pledge (30d)"):
+        assert hidden_col not in watchlist_tbl.columns
     assert not watchlist_tbl.empty
 
     assert "LTP (₹)" in bse_dfs[-1].value.columns
@@ -578,3 +579,7 @@ def test_build_buy_watchlist_ranking_and_pledge_flags() -> None:
     assert wl.loc[0, "deal_vwap"] == 716.5
     assert wl.loc[0, "pledge_flag"] == "Pledge 0.12% (2026-12-10)"
     assert wl.loc[1, "pledge_flag"] == "None (30d)"
+    assert "ICICI PRUDENTIAL MUTUAL FUND" in wl.loc[0, "flow_note"]
+    assert "Buy VWAP ₹716.50" in wl.loc[0, "flow_note"]
+    assert "Pledge 0.12% (2026-12-10)" in wl.loc[0, "flow_note"]
+    assert "No 30d pledge" in wl.loc[1, "flow_note"]

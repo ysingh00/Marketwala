@@ -321,6 +321,7 @@ def build_buy_watchlist(
     buy_deals = deals_df[deals_df["buy_sell"] == "BUY"].copy()
     vwap_map: dict[str, float] = {}
     buyers_map: dict[str, str] = {}
+    buyers_note_map: dict[str, str] = {}
     if not buy_deals.empty:
         for sym, grp in buy_deals.groupby("symbol"):
             qty_sum = float(grp["quantity"].sum())
@@ -329,11 +330,25 @@ def build_buy_watchlist(
                 vwap_map[str(sym)] = round((val_sum_cr * 1e7) / qty_sum, 2)
             uniq_buyers = list(dict.fromkeys(str(c) for c in grp["client_name"] if c))
             buyers_map[str(sym)] = ", ".join(uniq_buyers[:3])
+            by_client = (
+                grp.groupby("client_name", as_index=False)["value_cr"]
+                .sum()
+                .sort_values("value_cr", ascending=False)
+            )
+            buyer_parts = [
+                f"{row['client_name']} (₹{row['value_cr']:,.2f} Cr)"
+                for _, row in by_client.head(2).iterrows()
+                if row["client_name"]
+            ]
+            if len(by_client) > 2:
+                buyer_parts.append(f"+{len(by_client) - 2} more")
+            buyers_note_map[str(sym)] = ", ".join(buyer_parts)
 
     rows: list[dict] = []
     for _, r in candidates.iterrows():
         sym = str(r["symbol"])
         inst_net = round(float(r.get("fii_net_cr", 0.0) or 0.0) + float(r.get("dii_net_cr", 0.0) or 0.0), 2)
+        net_val = round(float(r["net_value_cr"]), 2)
         bias = str(r["flow_bias"])
         if bias == BIAS_BULLISH and inst_net > 0:
             setup, tier = "Strong Bullish Flow", 0
@@ -354,6 +369,21 @@ def build_buy_watchlist(
         )
         pledge_note = _match_latest_pledge_flag(sym, str(r.get("security_name", "")), pledges_df)
 
+        note_parts: list[str] = []
+        buyer_summary = buyers_note_map.get(sym) or buyers_map.get(sym) or str(r.get("top_clients", ""))
+        if buyer_summary:
+            note_parts.append(buyer_summary)
+        if deal_vwap is not None:
+            vwap_txt = f"Buy VWAP ₹{deal_vwap:,.2f}"
+            if vs_deal is not None:
+                vwap_txt += f" (LTP {vs_deal:+.1f}% vs VWAP)"
+            note_parts.append(vwap_txt)
+        flow_txt = f"Net {net_val:+,.2f} Cr"
+        if inst_net != 0:
+            flow_txt += f" (Inst. {inst_net:+,.2f} Cr)"
+        note_parts.append(flow_txt)
+        note_parts.append("No 30d pledge" if pledge_note == "None (30d)" else pledge_note)
+
         rows.append(
             {
                 "_tier": tier,
@@ -365,10 +395,11 @@ def build_buy_watchlist(
                 "move": str(r.get("move", "—") or "—"),
                 "deal_vwap": deal_vwap,
                 "vs_deal_pct": vs_deal,
-                "net_value_cr": round(float(r["net_value_cr"]), 2),
+                "net_value_cr": net_val,
                 "inst_net_cr": inst_net,
                 "pledge_flag": pledge_note,
                 "key_buyers": buyers_map.get(sym) or str(r.get("top_clients", "")),
+                "flow_note": " • ".join(note_parts),
                 "last_trade_date": r.get("last_trade_date"),
             }
         )
@@ -377,4 +408,4 @@ def build_buy_watchlist(
         ["_tier", "inst_net_cr", "net_value_cr"],
         ascending=[True, False, False],
     )
-    return out.drop(columns=["_tier"]).head(max_rows).reset_index(drop=True).reset_index(drop=True)
+    return out.drop(columns=["_tier"]).head(max_rows).reset_index(drop=True)

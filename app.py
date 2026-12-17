@@ -690,12 +690,7 @@ def _render_buy_watchlist(
             "ltp": "LTP (₹)",
             "pct_change": "Change (%)",
             "move": "Move",
-            "deal_vwap": "Deal VWAP (₹)",
-            "vs_deal_pct": "vs Deal (%)",
-            "net_value_cr": "Net flow (₹ Cr)",
-            "inst_net_cr": "Inst. net (₹ Cr)",
-            "pledge_flag": "Pledge (30d)",
-            "key_buyers": "Key buyers",
+            "flow_note": "Key Buyers / Flow Note",
             "last_trade_date": "Deal date",
         }
         wl_view = filtered_wl[list(wl_cols.keys())].rename(columns=wl_cols)
@@ -703,13 +698,12 @@ def _render_buy_watchlist(
             _style_price_dataframe(wl_view),
             column_config={
                 "LTP (₹)": st.column_config.NumberColumn("LTP (₹)", format="₹%.2f"),
-                "Deal VWAP (₹)": st.column_config.NumberColumn("Deal VWAP (₹)", format="₹%.2f"),
                 "Change (%)": st.column_config.NumberColumn("Change (%)", format="%.2f%%"),
-                "vs Deal (%)": st.column_config.NumberColumn("vs Deal (%)", format="%.2f%%"),
+                "Key Buyers / Flow Note": st.column_config.TextColumn("Key Buyers / Flow Note", width="large"),
             },
             hide_index=True,
             key=f"{wl_prefix}_df",
-            alt=f"{exchange} buy-side stock watchlist ranked by institutional net flow, entry VWAP, and promoter pledges",
+            alt=f"{exchange} buy-side stock watchlist ranked by institutional net flow with key buyers and flow notes",
         )
 
 
