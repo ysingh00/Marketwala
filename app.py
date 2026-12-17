@@ -20,7 +20,6 @@ from analytics import (
     GROUP_OTHER,
     build_buy_watchlist,
     enrich_deals_df,
-    summarize_fii_dii_pivot,
     summarize_top_clients,
     summarize_top_stocks,
 )
@@ -717,14 +716,11 @@ def _render_buy_watchlist(
 def _render_top_stocks_tab(
     filtered_deals: pd.DataFrame,
     top_stocks: pd.DataFrame,
-    pledges_df: pd.DataFrame,
     exchange: str,
 ) -> None:
     if top_stocks.empty:
         st.info(f"No {exchange} bulk or block deals match your current filters.")
         return
-
-    _render_buy_watchlist(filtered_deals, top_stocks, pledges_df, exchange)
 
     chart_col1, chart_col2 = st.columns(2)
 
@@ -950,128 +946,6 @@ def _render_top_stocks_tab(
             mime="text/csv",
             icon=":material/download:",
             key=f"{exchange.lower()}_download_csv",
-        )
-
-
-def _render_flows_tab(flows_df: pd.DataFrame, exchange: str) -> None:
-    if flows_df.empty:
-        st.info("No FII/DII aggregate flow records stored yet. Click **Fetch latest NSE data** or enable demo mode.")
-        return
-
-    if exchange == "BSE":
-        st.caption(
-            "Daily FII/FPI and DII cash totals are reported at the combined Indian market level "
-            "(NSE + BSE + MSEI). Use the **Most traded stocks** and **Clients & deal blotter** tabs "
-            "for BSE-specific large deals."
-        )
-
-    pivot = summarize_fii_dii_pivot(flows_df)
-    fig = go.Figure()
-    fig.add_trace(
-        go.Bar(
-            x=pivot["trade_date"],
-            y=pivot["FII/FPI"],
-            name="FII / FPI net (₹ Cr)",
-            marker_color="#2563eb",
-        )
-    )
-    fig.add_trace(
-        go.Bar(
-            x=pivot["trade_date"],
-            y=pivot["DII"],
-            name="DII net (₹ Cr)",
-            marker_color="#f59e0b",
-        )
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=pivot["trade_date"],
-            y=pivot["Combined Net (₹ Cr)"],
-            name="Combined net (₹ Cr)",
-            mode="lines+markers",
-            line=dict(color="#111827", width=2),
-        )
-    )
-    fig.update_layout(
-        title="Daily FII/FPI vs. DII net cash market flows (₹ Cr)",
-        barmode="group",
-        xaxis_title="Trade date",
-        yaxis_title="Net flow (₹ Cr)",
-        height=440,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
-    )
-    st.plotly_chart(
-        fig,
-        key="market_flows_chart",
-        alt="Daily FII and DII net cash market flows in crore rupees over time",
-    )
-
-    with st.container(border=True):
-        controls = _table_card_header(
-            "Daily FII/FPI & DII breakdown",
-            f"Showing {len(flows_df)} flow records",
-        )
-        categories = sorted(flows_df["category"].unique().tolist())
-        min_dt = flows_df["trade_date"].min()
-        max_dt = flows_df["trade_date"].max()
-
-        with controls.popover("Filter", icon=":material/filter_list:"):
-            sel_cats = st.pills(
-                "Category",
-                options=categories,
-                default=categories,
-                selection_mode="multi",
-                key="flows_tbl_cats",
-            )
-            flow_dir = st.segmented_control(
-                "Net flow direction",
-                options=["All", "Net Buyer (>=0)", "Net Seller (<0)"],
-                default="All",
-                required=True,
-                key="flows_tbl_dir",
-            )
-            if min_dt < max_dt:
-                flow_dates = st.date_input(
-                    "Date range",
-                    value=(min_dt, max_dt),
-                    min_value=min_dt,
-                    max_value=max_dt,
-                    key="flows_tbl_dates",
-                )
-            else:
-                flow_dates = (min_dt, max_dt)
-                st.caption(f"Only 1 trade date stored ({min_dt}).")
-
-        filtered_flows = flows_df[flows_df["category"].isin(list(sel_cats))].copy()
-        if flow_dir == "Net Buyer (>=0)":
-            filtered_flows = filtered_flows[filtered_flows["net_value_cr"] >= 0]
-        elif flow_dir == "Net Seller (<0)":
-            filtered_flows = filtered_flows[filtered_flows["net_value_cr"] < 0]
-        if isinstance(flow_dates, tuple) and len(flow_dates) == 2:
-            f_start, f_end = flow_dates
-        else:
-            f_start = f_end = flow_dates
-        filtered_flows = filtered_flows[
-            (filtered_flows["trade_date"] >= f_start) & (filtered_flows["trade_date"] <= f_end)
-        ]
-
-        if len(filtered_flows) != len(flows_df):
-            st.caption(f"Table filter active: showing {len(filtered_flows)} of {len(flows_df)} rows.")
-
-        st.dataframe(
-            filtered_flows.rename(
-                columns={
-                    "trade_date": "Date",
-                    "category": "Category",
-                    "buy_value_cr": "Buy (₹ Cr)",
-                    "sell_value_cr": "Sell (₹ Cr)",
-                    "net_value_cr": "Net (₹ Cr)",
-                    "fetched_at": "Fetched at (UTC)",
-                }
-            ),
-            hide_index=True,
-            key="market_flows_df",
-            alt="Daily FII and DII buy, sell, and net cash market values",
         )
 
 
@@ -1755,18 +1629,18 @@ def main() -> None:
 
     _render_kpis(flows_df, filtered_deals, top_stocks, exchange)
 
-    tab_stocks, tab_flows, tab_clients, tab_pledges = st.tabs(
+    tab_stocks, tab_watchlist, tab_clients, tab_pledges = st.tabs(
         [
             f"Most traded stocks ({exchange})",
-            "FII / DII net flows",
+            f"Buy-side watchlist ({exchange})",
             f"Clients & deal blotter ({exchange})",
             f"Promoter pledges ({exchange})",
         ]
     )
     with tab_stocks:
-        _render_top_stocks_tab(filtered_deals, top_stocks, pledges_df, exchange)
-    with tab_flows:
-        _render_flows_tab(flows_df, exchange)
+        _render_top_stocks_tab(filtered_deals, top_stocks, exchange)
+    with tab_watchlist:
+        _render_buy_watchlist(filtered_deals, top_stocks, pledges_df, exchange)
     with tab_clients:
         _render_clients_tab(filtered_deals, exchange)
     with tab_pledges:

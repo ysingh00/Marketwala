@@ -359,42 +359,48 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch, tmp_path: Path
     assert {"bse_date_range", "bse_pledge_date_range"}.issubset(bse_date_keys)
     assert "ISIN" in _main_dfs(at)[-1].value.columns
 
-    # Watchlist = main[0]; Top 5 Bullish / Bearish = main[1], main[2]; stocks = main[3]; flows = main[4]
+    # Top 5 Bullish / Bearish = main[0], main[1]; stocks = main[2]; Buy-side watchlist tab = main[3]
+    assert [t.label for t in at.tabs] == [
+        "Most traded stocks (BSE)",
+        "Buy-side watchlist (BSE)",
+        "Clients & deal blotter (BSE)",
+        "Promoter pledges (BSE)",
+    ]
     bse_dfs = _main_dfs(at)
-    watchlist_tbl = bse_dfs[0].value
+    assert 0 < len(bse_dfs[0].value) <= 5
+    assert (bse_dfs[0].value["Net (₹ Cr)"] > 0).all()
+    assert 0 < len(bse_dfs[1].value) <= 5
+    assert (bse_dfs[1].value["Net (₹ Cr)"] < 0).all()
+
+    total_bse_stocks = len(bse_dfs[2].value)
+    assert "Flow bias" in bse_dfs[2].value.columns
+    assert "LTP (₹)" in bse_dfs[2].value.columns
+    assert "Change (%)" in bse_dfs[2].value.columns
+    assert "Move" in bse_dfs[2].value.columns
+    assert set(bse_dfs[2].value["Move"]).issubset({"▲", "▼", "•", "—"})
+
+    watchlist_tbl = bse_dfs[3].value
     assert "Deal VWAP (₹)" in watchlist_tbl.columns
     assert "Pledge (30d)" in watchlist_tbl.columns
     assert not watchlist_tbl.empty
-    assert 0 < len(bse_dfs[1].value) <= 5
-    assert (bse_dfs[1].value["Net (₹ Cr)"] > 0).all()
-    assert 0 < len(bse_dfs[2].value) <= 5
-    assert (bse_dfs[2].value["Net (₹ Cr)"] < 0).all()
 
-    total_bse_stocks = len(bse_dfs[3].value)
-    assert "Flow bias" in bse_dfs[3].value.columns
-    assert "LTP (₹)" in bse_dfs[3].value.columns
-    assert "Change (%)" in bse_dfs[3].value.columns
-    assert "Move" in bse_dfs[3].value.columns
-    assert set(bse_dfs[3].value["Move"]).issubset({"▲", "▼", "•", "—"})
     assert "LTP (₹)" in bse_dfs[-1].value.columns
     assert "Change (%)" in bse_dfs[-1].value.columns
     assert "Move" in bse_dfs[-1].value.columns
     at.get_by_key("bse_stocks_tbl_bias").set_value([BIAS_BULLISH]).run()
     assert not at.exception
-    bullish_df = _main_dfs(at)[3].value
+    bullish_df = _main_dfs(at)[2].value
     assert not bullish_df.empty
     assert (bullish_df["Flow bias"] == BIAS_BULLISH).all()
 
     at.get_by_key("bse_stocks_tbl_bias").set_value(list(at.get_by_key("bse_stocks_tbl_bias").options)).run()
     at.get_by_key("bse_stocks_tbl_inst").set_value("Has FII").run()
     assert not at.exception
-    filtered_bse_stocks = len(_main_dfs(at)[3].value)
+    filtered_bse_stocks = len(_main_dfs(at)[2].value)
     assert 0 < filtered_bse_stocks < total_bse_stocks
 
-    at.get_by_key("flows_tbl_cats").set_value(["FII/FPI"]).run()
+    at.get_by_key("bse_watchlist_hide_extended").set_value(True).run()
     assert not at.exception
-    flows_tbl = _main_dfs(at)[4].value
-    assert (flows_tbl["Category"] == "FII/FPI").all()
 
 
 def test_git_push_helpers_isolate_app_and_db_changes(tmp_path: Path, monkeypatch) -> None:
