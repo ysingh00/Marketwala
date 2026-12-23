@@ -63,6 +63,7 @@ from storage import (
     upsert_large_deals,
     upsert_promoter_pledges,
 )
+from stock_detail import build_stock_url, render_stock_detail_page
 
 st.set_page_config(
     page_title="NSE & BSE FII / DII Trading Dashboard",
@@ -712,9 +713,28 @@ def _render_buy_watchlist(
             "last_trade_date": "Deal date",
         }
         wl_view = filtered_wl[list(wl_cols.keys())].rename(columns=wl_cols)
+        wl_view.insert(
+            0,
+            "Full",
+            [
+                build_stock_url(
+                    str(r["symbol"]),
+                    exchange,
+                    company_name=str(r.get("security_name", "")),
+                )
+                for _, r in filtered_wl.iterrows()
+            ],
+        )
         st.dataframe(
             _style_price_dataframe(wl_view),
             column_config={
+                "Full": st.column_config.LinkColumn(
+                    "Full",
+                    display_text=":material/open_in_new:",
+                    help="Open complete stock report & 5-year price trend in a new window",
+                    pinned=True,
+                    width="small",
+                ),
                 "LTP (₹)": st.column_config.NumberColumn("LTP (₹)", format="₹%.2f"),
                 "Change (%)": st.column_config.NumberColumn("Change (%)", format="%.2f%%"),
                 "Key Buyers / Flow Note": st.column_config.TextColumn("Key Buyers / Flow Note", width="large"),
@@ -927,12 +947,33 @@ def _render_top_stocks_tab(
             "top_clients": "Key clients",
         }
         table_df = filtered_stocks[list(display_cols.keys())].rename(columns=display_cols)
+        table_df_display = table_df.copy()
+        table_df_display.insert(
+            0,
+            "Full",
+            [
+                build_stock_url(
+                    str(r["symbol"]),
+                    exchange,
+                    security_code=str(r.get("security_code", "")),
+                    company_name=str(r.get("security_name", "")),
+                )
+                for _, r in filtered_stocks.iterrows()
+            ],
+        )
         if len(filtered_stocks) != len(top_stocks):
             st.caption(f"Table filter active: showing {len(filtered_stocks)} of {len(top_stocks)} stocks.")
 
         st.dataframe(
-            _style_price_dataframe(table_df),
+            _style_price_dataframe(table_df_display),
             column_config={
+                "Full": st.column_config.LinkColumn(
+                    "Full",
+                    display_text=":material/open_in_new:",
+                    help="Open complete stock report & 5-year price trend in a new window",
+                    pinned=True,
+                    width="small",
+                ),
                 "LTP (₹)": st.column_config.NumberColumn("LTP (₹)", format="₹%.2f"),
                 "Change (%)": st.column_config.NumberColumn("Change (%)", format="%.2f%%"),
                 "Net imbalance (%)": st.column_config.NumberColumn(
@@ -1368,9 +1409,29 @@ def _render_pledges_tab(
             "lender": "Lender / Entity",
         }
         out_df = tbl_df[list(display_map.keys())].rename(columns=display_map)
+        out_df_display = out_df.copy()
+        out_df_display.insert(
+            0,
+            "Full",
+            [
+                build_stock_url(
+                    str(r["isin"]),
+                    exchange,
+                    company_name=str(r.get("company_name", "")),
+                )
+                for _, r in tbl_df.iterrows()
+            ],
+        )
         st.dataframe(
-            _style_price_dataframe(out_df),
+            _style_price_dataframe(out_df_display),
             column_config={
+                "Full": st.column_config.LinkColumn(
+                    "Full",
+                    display_text=":material/open_in_new:",
+                    help="Open complete stock report & 5-year price trend in a new window",
+                    pinned=True,
+                    width="small",
+                ),
                 "LTP (₹)": st.column_config.NumberColumn("LTP (₹)", format="₹%.2f"),
                 "Change (%)": st.column_config.NumberColumn("Change (%)", format="%.2f%%"),
                 "% Equity": st.column_config.NumberColumn("% Equity", format="%.2f%%"),
@@ -1580,6 +1641,16 @@ def main() -> None:
     is_cloud = _is_cloud_environment()
     if is_cloud and not st.session_state.get("authenticated_user"):
         _render_login_gate()
+        return
+
+    stock_param = str(st.query_params.get("stock") or "").strip()
+    if stock_param:
+        render_stock_detail_page(
+            symbol=stock_param,
+            exchange=str(st.query_params.get("exchange") or "NSE"),
+            security_code=str(st.query_params.get("code") or ""),
+            company_name=str(st.query_params.get("name") or ""),
+        )
         return
 
     with st.container(horizontal=True, vertical_alignment="center"):
