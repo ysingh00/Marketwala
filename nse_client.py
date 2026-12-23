@@ -10,6 +10,8 @@ import pandas as pd
 import requests
 
 from parsing import (
+    DEFAULT_LOOKBACK_DAYS,
+    filter_recent_rows,
     normalize_buy_sell,
     parse_deals_csv,
     parse_indian_date,
@@ -61,7 +63,12 @@ def normalize_nse_pledge_action(raw_event_type: Any) -> str:
     return "Other"
 
 
-def _extract_nse_pledge_rows(payload: Any) -> list[dict]:
+def _extract_nse_pledge_rows(
+    payload: Any,
+    *,
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+    reference_date: date | None = None,
+) -> list[dict]:
     """Normalize NSE /api/corporate-pledgedata-sast3132 response into pledge rows."""
     if not isinstance(payload, dict):
         raise NseFetchError("Unexpected payload format from NSE pledge endpoint.")
@@ -120,7 +127,12 @@ def _extract_nse_pledge_rows(payload: Any) -> list[dict]:
                 "fetched_at": fetched_at,
             }
         )
-    return rows
+    return filter_recent_rows(
+        rows,
+        date_key="trans_date",
+        lookback_days=lookback_days,
+        reference_date=reference_date,
+    )
 
 
 class NseClient:
@@ -175,8 +187,8 @@ class NseClient:
                     time.sleep(1.2 * attempt)
         raise NseFetchError(f"Failed fetching {url}: {last_error}")
 
-    def fetch_fii_dii_flows(self) -> list[dict]:
-        """Fetch latest daily aggregate FII/FPI & DII cash trading statistics."""
+    def fetch_fii_dii_flows(self, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> list[dict]:
+        """Fetch daily aggregate FII/FPI & DII cash trading statistics within lookback_days."""
         payload = self._get_json(NSE_FII_DII_API)
         if not isinstance(payload, list):
             raise NseFetchError("Unexpected payload format from NSE FII/DII endpoint.")
@@ -196,10 +208,10 @@ class NseClient:
                     "fetched_at": fetched_at,
                 }
             )
-        return rows
+        return filter_recent_rows(rows, date_key="trade_date", lookback_days=lookback_days)
 
-    def fetch_large_deals(self) -> list[dict]:
-        """Fetch latest daily Bulk Deals and Block Deals from NSE."""
+    def fetch_large_deals(self, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> list[dict]:
+        """Fetch NSE Bulk Deals and Block Deals within lookback_days."""
         payload = self._get_json(NSE_LARGE_DEALS_API)
         if not isinstance(payload, dict):
             raise NseFetchError("Unexpected payload format from NSE large deals endpoint.")
@@ -259,9 +271,9 @@ class NseClient:
                         "fetched_at": fetched_at,
                     }
                 )
-        return rows
+        return filter_recent_rows(rows, date_key="trade_date", lookback_days=lookback_days)
 
-    def fetch_promoter_pledges(self, lookback_days: int = 30) -> list[dict]:
+    def fetch_promoter_pledges(self, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> list[dict]:
         """Fetch NSE SAST Reg 31/32 promoter pledge & release disclosures."""
         to_dt = date.today()
         from_dt = to_dt - timedelta(days=lookback_days)
@@ -271,7 +283,7 @@ class NseClient:
             f"&to_date={to_dt.strftime('%d-%m-%Y')}"
         )
         payload = self._get_json(url, referer=NSE_PLEDGE_PAGE_URL)
-        return _extract_nse_pledge_rows(payload)
+        return _extract_nse_pledge_rows(payload, lookback_days=lookback_days, reference_date=to_dt)
 
 
 def parse_nse_deals_csv(raw_bytes: bytes, deal_type: str = "BULK") -> list[dict]:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -12,6 +12,15 @@ import pandas as pd
 from auth import hash_password, normalize_user_id, validate_user_id, verify_password
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "nse_dashboard.db"
+DEFAULT_RETENTION_DAYS = 7
+
+_MARKET_DATE_COLUMNS = (
+    ("fii_dii_flows", "trade_date"),
+    ("large_deals", "trade_date"),
+    ("bse_large_deals", "trade_date"),
+    ("promoter_pledges", "trans_date"),
+    ("nse_promoter_pledges", "trans_date"),
+)
 
 _EXCHANGE_TABLES = {
     "NSE": "large_deals",
@@ -477,3 +486,25 @@ def list_dashboard_users(db_path: Path | None = None) -> pd.DataFrame:
     if not df.empty:
         df["is_active"] = df["is_active"].astype(bool)
     return df
+
+
+def prune_old_market_data(
+    lookback_days: int = DEFAULT_RETENTION_DAYS,
+    *,
+    reference_date: date | None = None,
+    db_path: Path | None = None,
+) -> dict[str, int]:
+    """Delete market rows older than lookback_days while keeping dashboard_users intact."""
+    resolved = _resolve_db_path(db_path)
+    if not resolved.exists():
+        return {tbl: 0 for tbl, _ in _MARKET_DATE_COLUMNS}
+
+    cutoff_iso = ((reference_date or date.today()) - timedelta(days=lookback_days)).isoformat()
+    deleted: dict[str, int] = {}
+    with get_connection(resolved) as conn:
+        for table_name, date_col in _MARKET_DATE_COLUMNS:
+            cur = conn.execute(f"DELETE FROM {table_name} WHERE {date_col} < ?", (cutoff_iso,))
+            deleted[table_name] = int(cur.rowcount or 0)
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    return deleted

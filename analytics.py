@@ -270,9 +270,9 @@ def _alnum_upper(text: object) -> str:
 
 
 def _match_latest_pledge_flag(symbol: str, company_name: str, pledges_df: pd.DataFrame | None) -> str:
-    """Return latest 30d promoter pledge/unpledge note for a symbol or 'None (30d)'."""
+    """Return latest 7d promoter pledge/unpledge note for a symbol or 'None (7d)'."""
     if pledges_df is None or pledges_df.empty:
-        return "None (30d)"
+        return "None (7d)"
 
     sym_norm = _alnum_upper(symbol)
     comp_norm = _alnum_upper(company_name)
@@ -295,7 +295,7 @@ def _match_latest_pledge_flag(symbol: str, company_name: str, pledges_df: pd.Dat
 
     hits = pledges_df[matched_mask]
     if hits.empty:
-        return "None (30d)"
+        return "None (7d)"
     latest = hits.sort_values("trans_date", ascending=False).iloc[0]
     pct_val = float(latest.get("pct_equity", 0.0) or 0.0)
     return f"{latest['action_type']} {pct_val:.2f}% ({latest['trans_date']})"
@@ -382,7 +382,7 @@ def build_buy_watchlist(
         if inst_net != 0:
             flow_txt += f" (Inst. {inst_net:+,.2f} Cr)"
         note_parts.append(flow_txt)
-        note_parts.append("No 30d pledge" if pledge_note == "None (30d)" else pledge_note)
+        note_parts.append("No 7d pledge" if pledge_note == "None (7d)" else pledge_note)
 
         rows.append(
             {

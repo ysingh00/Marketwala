@@ -234,7 +234,10 @@ def test_nse_pledge_parser_and_sqlite_isolation(tmp_path: Path) -> None:
             },
         ]
     }
-    rows = _extract_nse_pledge_rows(payload)
+    from datetime import date
+
+    assert len(_extract_nse_pledge_rows(payload, lookback_days=7, reference_date=date(2026, 12, 18))) == 0
+    rows = _extract_nse_pledge_rows(payload, lookback_days=-1)
     assert len(rows) == 2
     assert rows[0]["action_type"] == "Pledge"
     assert rows[1]["action_type"] == "Unpledge"
@@ -299,13 +302,16 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch, tmp_path: Path
     assert at_cloud.error
     assert not at_cloud.metric
 
-    # Valid credentials sign in, hide admin/local buttons, and expose Sign out
+    # Valid credentials sign in, hide admin/local buttons, and expose Sign out + Live rates
     at_cloud.text_input(key="login_user_id").set_value("  CLIENT01  ")
     at_cloud.text_input(key="login_password").set_value("Secret@2026")
     at_cloud.button[0].click().run()
     assert not at_cloud.exception
     assert len(at_cloud.metric) == 8
     assert len(at_cloud.tabs) == 4
+    cloud_main_keys = {getattr(el, "key", None) for el in at_cloud.button}
+    assert "top_live_rates_btn" in cloud_main_keys
+    assert "top_refresh_btn" not in cloud_main_keys
     sidebar_keys = {getattr(el, "key", None) for el in at_cloud.sidebar.button}
     assert "refresh_and_push_btn" not in sidebar_keys
     assert "push_app_changes_btn" not in sidebar_keys
@@ -318,13 +324,17 @@ def test_streamlit_app_renders_nse_and_bse_demo_mode(monkeypatch, tmp_path: Path
     assert not at_cloud.exception
     assert not at_cloud.metric
 
-    # Local hub mode opens unlocked, keeps 4 main tabs, puts Admin in sidebar, and shows top Refresh data
+    # Local hub mode opens unlocked, keeps 4 main tabs, puts Admin in sidebar, and keeps Live rates separate from Refresh data
     monkeypatch.setenv("MARKETWALA_CLOUD_MODE", "0")
     at = AppTest.from_file(str(app_path), default_timeout=15)
     at.run()
     assert not at.exception
     assert len(at.tabs) == 4
-    assert "top_refresh_btn" in {getattr(el, "key", None) for el in at.button}
+    local_top_keys = {getattr(el, "key", None) for el in at.button}
+    assert {"top_live_rates_btn", "top_refresh_btn"}.issubset(local_top_keys)
+    at.button(key="top_live_rates_btn").click().run()
+    assert not at.exception
+    assert any("live NSE & BSE share rates" in s.value for s in at.success)
     local_btn_keys = {getattr(el, "key", None) for el in at.sidebar.button}
     assert {"refresh_and_push_btn", "push_app_changes_btn", "push_users_to_cloud_btn"}.issubset(local_btn_keys)
     admin_users_tbl = at.sidebar.dataframe[0].value
@@ -466,15 +476,49 @@ def test_fetch_data_push_db_flag(monkeypatch) -> None:
     import fetch_data
 
     pushed_calls: list[bool] = []
+    seen_days: list[tuple[str, int]] = []
     monkeypatch.setattr(fetch_data, "push_db_to_github", lambda: (pushed_calls.append(True) or True, "Pushed ok"))
-    monkeypatch.setattr(fetch_data.NseClient, "fetch_fii_dii_flows", lambda self: [])
-    monkeypatch.setattr(fetch_data.NseClient, "fetch_large_deals", lambda self: [])
-    monkeypatch.setattr(fetch_data.NseClient, "fetch_promoter_pledges", lambda self, lookback_days=30: [])
-    monkeypatch.setattr(fetch_data.BseClient, "fetch_large_deals", lambda self: [])
-    monkeypatch.setattr(fetch_data.BseClient, "fetch_promoter_pledges", lambda self, lookback_days=30: [])
+    monkeypatch.setattr(
+        fetch_data,
+        "prune_old_market_data",
+        lambda lookback_days=7: seen_days.append(("prune", lookback_days)) or {},
+    )
+    monkeypatch.setattr(
+        fetch_data.NseClient,
+        "fetch_fii_dii_flows",
+        lambda self, lookback_days=7: seen_days.append(("flows", lookback_days)) or [],
+    )
+    monkeypatch.setattr(
+        fetch_data.NseClient,
+        "fetch_large_deals",
+        lambda self, lookback_days=7: seen_days.append(("nse_deals", lookback_days)) or [],
+    )
+    monkeypatch.setattr(
+        fetch_data.NseClient,
+        "fetch_promoter_pledges",
+        lambda self, lookback_days=7: seen_days.append(("nse_pledges", lookback_days)) or [],
+    )
+    monkeypatch.setattr(
+        fetch_data.BseClient,
+        "fetch_large_deals",
+        lambda self, lookback_days=7: seen_days.append(("bse_deals", lookback_days)) or [],
+    )
+    monkeypatch.setattr(
+        fetch_data.BseClient,
+        "fetch_promoter_pledges",
+        lambda self, lookback_days=7: seen_days.append(("bse_pledges", lookback_days)) or [],
+    )
 
     assert fetch_data.main(["--push-db"]) == 0
     assert pushed_calls == [True]
+    assert dict(seen_days) == {
+        "flows": 7,
+        "nse_deals": 7,
+        "nse_pledges": 7,
+        "bse_deals": 7,
+        "bse_pledges": 7,
+        "prune": 7,
+    }
 
 
 def test_auth_hashing_and_user_crud(tmp_path: Path) -> None:
@@ -578,8 +622,66 @@ def test_build_buy_watchlist_ranking_and_pledge_flags() -> None:
     assert wl.loc[0, "setup"] == "Strong Bullish Flow"
     assert wl.loc[0, "deal_vwap"] == 716.5
     assert wl.loc[0, "pledge_flag"] == "Pledge 0.12% (2026-12-10)"
-    assert wl.loc[1, "pledge_flag"] == "None (30d)"
+    assert wl.loc[1, "pledge_flag"] == "None (7d)"
     assert "ICICI PRUDENTIAL MUTUAL FUND" in wl.loc[0, "flow_note"]
     assert "Buy VWAP ₹716.50" in wl.loc[0, "flow_note"]
     assert "Pledge 0.12% (2026-12-10)" in wl.loc[0, "flow_note"]
-    assert "No 30d pledge" in wl.loc[1, "flow_note"]
+    assert "No 7d pledge" in wl.loc[1, "flow_note"]
+
+
+def test_prune_old_market_data_and_7day_lookback_filter(tmp_path: Path) -> None:
+    from datetime import date, timedelta
+    from parsing import filter_recent_rows
+    from storage import (
+        authenticate_dashboard_user,
+        load_fii_dii_flows,
+        load_large_deals,
+        load_promoter_pledges,
+        prune_old_market_data,
+        upsert_dashboard_user,
+    )
+
+    ref = date(2026, 12, 18)
+    old_dt = (ref - timedelta(days=10)).isoformat()
+    recent_dt = (ref - timedelta(days=2)).isoformat()
+
+    raw_rows = [{"trade_date": old_dt, "v": 1}, {"trade_date": recent_dt, "v": 2}]
+    filtered = filter_recent_rows(raw_rows, date_key="trade_date", lookback_days=7, reference_date=ref)
+    assert [r["trade_date"] for r in filtered] == [recent_dt]
+
+    db_path = tmp_path / "prune.db"
+    upsert_dashboard_user("admin", "StrongPass#2026", db_path=db_path)
+    upsert_fii_dii_flows(
+        [
+            {"trade_date": old_dt, "category": "FII/FPI", "buy_value_cr": 100, "sell_value_cr": 90, "net_value_cr": 10, "fetched_at": "T"},
+            {"trade_date": recent_dt, "category": "FII/FPI", "buy_value_cr": 200, "sell_value_cr": 150, "net_value_cr": 50, "fetched_at": "T"},
+        ],
+        db_path=db_path,
+    )
+    for ex in ("NSE", "BSE"):
+        upsert_large_deals(
+            [
+                {"trade_date": old_dt, "deal_type": "BULK", "symbol": "OLD", "security_name": "Old Ltd", "client_name": "C1", "buy_sell": "BUY", "quantity": 100, "price": 10.0, "value_cr": 0.01, "remarks": "", "fetched_at": "T"},
+                {"trade_date": recent_dt, "deal_type": "BULK", "symbol": "NEW", "security_name": "New Ltd", "client_name": "C2", "buy_sell": "BUY", "quantity": 100, "price": 10.0, "value_cr": 0.01, "remarks": "", "fetched_at": "T"},
+            ],
+            db_path=db_path,
+            exchange=ex,
+        )
+        upsert_promoter_pledges(
+            [
+                {"record_id": f"{ex}-OLD", "trans_date": old_dt, "disclosed_date": old_dt, "company_name": "Old Ltd", "isin": "INE1", "promoter_name": "P1", "action_type": "Pledge", "raw_trans_type": "Pledge", "quantity": 10, "pct_equity": 1.0, "post_pledge_pct": 1.0, "lender": "", "reason": "", "fetched_at": "T"},
+                {"record_id": f"{ex}-NEW", "trans_date": recent_dt, "disclosed_date": recent_dt, "company_name": "New Ltd", "isin": "INE2", "promoter_name": "P2", "action_type": "Pledge", "raw_trans_type": "Pledge", "quantity": 10, "pct_equity": 1.0, "post_pledge_pct": 1.0, "lender": "", "reason": "", "fetched_at": "T"},
+            ],
+            db_path=db_path,
+            exchange=ex,
+        )
+
+    deleted = prune_old_market_data(lookback_days=7, reference_date=ref, db_path=db_path)
+    assert all(count == 1 for count in deleted.values())
+    assert list(load_fii_dii_flows(db_path=db_path)["trade_date"].astype(str)) == [recent_dt]
+    assert list(load_large_deals(db_path=db_path, exchange="NSE")["symbol"]) == ["NEW"]
+    assert list(load_large_deals(db_path=db_path, exchange="BSE")["symbol"]) == ["NEW"]
+    assert list(load_promoter_pledges(db_path=db_path, exchange="NSE")["isin"]) == ["INE2"]
+    assert list(load_promoter_pledges(db_path=db_path, exchange="BSE")["isin"]) == ["INE2"]
+    # User accounts must survive market pruning
+    assert authenticate_dashboard_user("admin", "StrongPass#2026", db_path=db_path) is not None

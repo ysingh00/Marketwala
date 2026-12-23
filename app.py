@@ -47,6 +47,7 @@ from quotes import (
     fetch_nse_quotes,
 )
 from storage import (
+    DEFAULT_RETENTION_DAYS,
     authenticate_dashboard_user,
     delete_dashboard_user,
     has_active_dashboard_users,
@@ -54,6 +55,7 @@ from storage import (
     load_fii_dii_flows,
     load_large_deals,
     load_promoter_pledges,
+    prune_old_market_data,
     reset_dashboard_user_password,
     set_dashboard_user_active,
     upsert_dashboard_user,
@@ -195,20 +197,20 @@ def _table_card_header(title: str, caption: str | None = None):
         )
 
 
-def _fetch_nse_into_db() -> tuple[int, int, list[str]]:
+def _fetch_nse_into_db(lookback_days: int = DEFAULT_RETENTION_DAYS) -> tuple[int, int, list[str]]:
     client = NseClient()
     errors: list[str] = []
     flows_count = 0
     deals_count = 0
 
     try:
-        flows = client.fetch_fii_dii_flows()
+        flows = client.fetch_fii_dii_flows(lookback_days=lookback_days)
         flows_count = upsert_fii_dii_flows(flows)
     except NseFetchError as exc:
         errors.append(f"NSE FII/DII feed: {exc}")
 
     try:
-        deals = client.fetch_large_deals()
+        deals = client.fetch_large_deals(lookback_days=lookback_days)
         deals_count = upsert_large_deals(deals, exchange="NSE")
     except NseFetchError as exc:
         errors.append(f"NSE bulk/block deals feed: {exc}")
@@ -216,16 +218,19 @@ def _fetch_nse_into_db() -> tuple[int, int, list[str]]:
     return flows_count, deals_count, errors
 
 
-def _fetch_bse_into_db() -> tuple[int, str | None]:
+def _fetch_bse_into_db(lookback_days: int = DEFAULT_RETENTION_DAYS) -> tuple[int, str | None]:
     client = BseClient()
     try:
-        deals = client.fetch_large_deals()
+        deals = client.fetch_large_deals(lookback_days=lookback_days)
         return upsert_large_deals(deals, exchange="BSE"), None
     except BseFetchError as exc:
         return 0, str(exc)
 
 
-def _fetch_pledges_into_db(exchange: str, lookback_days: int = 30) -> tuple[int, str | None]:
+def _fetch_pledges_into_db(
+    exchange: str,
+    lookback_days: int = DEFAULT_RETENTION_DAYS,
+) -> tuple[int, str | None]:
     if exchange == "NSE":
         client = NseClient()
         try:
@@ -269,39 +274,52 @@ def _run_push_app_changes() -> None:
         st.sidebar.error(f"GitHub push failed: {push_msg}")
 
 
-def _refresh_all_market_feeds() -> tuple[str, list[str]]:
-    """Fetch NSE flows/deals, BSE deals, and 30d pledges into SQLite and clear quote caches."""
-    errors: list[str] = []
-    flows_count, nse_deals_count, nse_errors = _fetch_nse_into_db()
-    errors.extend(nse_errors)
-
-    bse_deals_count, bse_err = _fetch_bse_into_db()
-    if bse_err:
-        errors.append(f"BSE deals: {bse_err}")
-
-    bse_pledges_count, bse_p_err = _fetch_pledges_into_db("BSE", lookback_days=30)
-    if bse_p_err:
-        errors.append(f"BSE pledges: {bse_p_err}")
-
-    nse_pledges_count, nse_p_err = _fetch_pledges_into_db("NSE", lookback_days=30)
-    if nse_p_err:
-        errors.append(f"NSE pledges: {nse_p_err}")
-
+def _clear_live_rate_caches() -> None:
+    """Clear cached NSE/BSE quote and ISIN maps so live rates re-fetch."""
     _cached_nse_quotes.clear()
     _cached_bse_quotes.clear()
     _cached_bse_isin_map.clear()
 
+
+def _refresh_all_market_feeds(
+    lookback_days: int = DEFAULT_RETENTION_DAYS,
+    *,
+    clear_quotes: bool = False,
+) -> tuple[str, list[str]]:
+    """Fetch last 7d NSE & BSE feeds into SQLite and remove older rows."""
+    errors: list[str] = []
+    flows_count, nse_deals_count, nse_errors = _fetch_nse_into_db(lookback_days=lookback_days)
+    errors.extend(nse_errors)
+
+    bse_deals_count, bse_err = _fetch_bse_into_db(lookback_days=lookback_days)
+    if bse_err:
+        errors.append(f"BSE deals: {bse_err}")
+
+    bse_pledges_count, bse_p_err = _fetch_pledges_into_db("BSE", lookback_days=lookback_days)
+    if bse_p_err:
+        errors.append(f"BSE pledges: {bse_p_err}")
+
+    nse_pledges_count, nse_p_err = _fetch_pledges_into_db("NSE", lookback_days=lookback_days)
+    if nse_p_err:
+        errors.append(f"NSE pledges: {nse_p_err}")
+
+    pruned = prune_old_market_data(lookback_days=lookback_days)
+    total_pruned = sum(pruned.values())
+
+    if clear_quotes:
+        _clear_live_rate_caches()
+
     summary = (
-        f"Refreshed: {flows_count} FII/DII, {nse_deals_count} NSE & {bse_deals_count} BSE deals, "
-        f"{nse_pledges_count} NSE & {bse_pledges_count} BSE pledges."
+        f"Refreshed last {lookback_days}d: {flows_count} FII/DII, {nse_deals_count} NSE & {bse_deals_count} BSE deals, "
+        f"{nse_pledges_count} NSE & {bse_pledges_count} BSE pledges (removed {total_pruned} old rows)."
     )
     return summary, errors
 
 
 def _run_refresh_and_push() -> None:
-    """Fetch all NSE & BSE deals, FII/DII flows, 30d pledges, clear quote caches, and push to GitHub."""
+    """Fetch last 7d NSE & BSE deals, flows, and pledges, prune older data, and push to GitHub."""
     with st.spinner("Refreshing NSE & BSE data and pushing to GitHub..."):
-        summary, errors = _refresh_all_market_feeds()
+        summary, errors = _refresh_all_market_feeds(clear_quotes=True)
         push_ok, push_msg = push_db_to_github()
 
     st.sidebar.success(summary)
@@ -314,17 +332,17 @@ def _run_refresh_and_push() -> None:
         st.sidebar.error(f"GitHub push failed: {push_msg}")
 
 
-def _run_top_refresh(*, is_cloud: bool) -> None:
-    """Refresh live market feeds (local hub) or reload live quotes/snapshot (Cloud)."""
-    if is_cloud:
-        _cached_nse_quotes.clear()
-        _cached_bse_quotes.clear()
-        _cached_bse_isin_map.clear()
-        st.session_state["top_refresh_notice"] = ("Refreshed live prices and latest Cloud snapshot.", [])
-        st.rerun()
+def _run_live_rates_refresh() -> None:
+    """Refresh only live LTP, % change, and ▲/▼ price indicators."""
+    _clear_live_rate_caches()
+    st.session_state["top_refresh_notice"] = ("Refreshed live NSE & BSE share rates.", [])
+    st.rerun()
 
-    with st.spinner("Refreshing NSE & BSE feeds and live prices..."):
-        summary, errors = _refresh_all_market_feeds()
+
+def _run_top_data_refresh() -> None:
+    """Refresh only last 7d NSE/BSE deals, FII/DII flows, and pledges into local SQLite."""
+    with st.spinner("Refreshing last 7d NSE & BSE market data..."):
+        summary, errors = _refresh_all_market_feeds(clear_quotes=False)
     st.session_state["top_refresh_notice"] = (summary, errors)
     st.rerun()
 
@@ -355,7 +373,7 @@ def _render_sidebar(active_exchange: str, *, is_cloud: bool) -> bool:
         type="primary",
         width="stretch",
         key="refresh_and_push_btn",
-        help="Fetch latest NSE & BSE deals, FII/DII flows, 30d pledges, live prices, and push to GitHub.",
+        help="Fetch last 7d NSE & BSE deals, FII/DII flows, pledges, remove older rows, and push to GitHub.",
     ):
         _run_refresh_and_push()
 
@@ -490,9 +508,9 @@ def _apply_sidebar_filters(
         today = date.today()
         min_dt = pledges_df[date_col].min()
         max_dt = pledges_df[date_col].max()
-        picker_min = min(min_dt, today - timedelta(days=30))
+        picker_min = min(min_dt, today - timedelta(days=DEFAULT_RETENTION_DAYS))
         picker_max = max(max_dt, today)
-        default_start = min(max_dt, max(min_dt, today - timedelta(days=30)))
+        default_start = min(max_dt, max(min_dt, today - timedelta(days=DEFAULT_RETENTION_DAYS)))
         pledge_dates = st.sidebar.date_input(
             "Promoter pledge date range",
             value=(default_start, picker_max),
@@ -641,14 +659,14 @@ def _render_buy_watchlist(
     pledges_df: pd.DataFrame,
     exchange: str,
 ) -> None:
-    """Render data-driven buy-side watchlist from institutional bulk/block flows & 30d pledges."""
+    """Render data-driven buy-side watchlist from institutional bulk/block flows & 7d pledges."""
     watchlist_df = build_buy_watchlist(filtered_deals, top_stocks, pledges_df=pledges_df, max_rows=10)
     wl_prefix = f"{exchange.lower()}_watchlist"
 
     with st.container(border=True):
         controls = _table_card_header(
             f"Buy-side watchlist ({exchange} deal-flow screening)",
-            "Ranked from net institutional buy imbalance, buy VWAP, and 30d promoter pledges — data screening only, not investment advice.",
+            "Ranked from net institutional buy imbalance, buy VWAP, and 7d promoter pledges — data screening only, not investment advice.",
         )
         if watchlist_df.empty:
             st.info(f"No bullish or institutional-absorption {exchange} candidates match the active date range and deal filters.")
@@ -669,7 +687,7 @@ def _render_buy_watchlist(
                 key=f"{wl_prefix}_hide_extended",
             )
             hide_pledged = st.toggle(
-                "Hide stocks with 30d pledge disclosures",
+                "Hide stocks with 7d pledge disclosures",
                 value=False,
                 key=f"{wl_prefix}_hide_pledged",
             )
@@ -1156,8 +1174,8 @@ def _render_pledges_tab(
 
     if pledges_df.empty or pledge_filter_bounds is None:
         st.info(
-            f"No {exchange} promoter pledge/unpledge data is stored locally yet. Click **Refresh data & push to Cloud** "
-            "in the left sidebar or enable **Preview with sample demo data**."
+            f"No {exchange} promoter pledge/unpledge disclosures found in the last {DEFAULT_RETENTION_DAYS} days. "
+            "Click **Refresh data** above or enable **Preview with sample demo data**."
         )
         return
 
@@ -1581,14 +1599,19 @@ def main() -> None:
                 width="content",
             )
             if st.button(
+                "Live rates",
+                icon=":material/currency_rupee:",
+                key="top_live_rates_btn",
+                help="Refresh live LTP, % change, and ▲/▼ price indicators without re-fetching deals or pledges",
+            ):
+                _run_live_rates_refresh()
+            if not is_cloud and st.button(
                 "Refresh data",
                 icon=":material/refresh:",
                 key="top_refresh_btn",
-                help="Fetch latest NSE & BSE deals, FII/DII flows, 30d pledges, and live prices"
-                if not is_cloud
-                else "Refresh live share prices and reload latest snapshot",
+                help="Fetch last 7d NSE & BSE deals, FII/DII flows, and pledges into the local database and remove old rows",
             ):
-                _run_top_refresh(is_cloud=is_cloud)
+                _run_top_data_refresh()
 
     refresh_notice = st.session_state.pop("top_refresh_notice", None)
     if refresh_notice:

@@ -3,10 +3,32 @@
 from __future__ import annotations
 
 import io
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import pandas as pd
+
+DEFAULT_LOOKBACK_DAYS = 7
+
+
+def filter_recent_rows(
+    rows: list[dict[str, Any]],
+    *,
+    date_key: str = "trade_date",
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+    reference_date: date | None = None,
+) -> list[dict[str, Any]]:
+    """Keep only rows whose date string falls within the last lookback_days days."""
+    if lookback_days < 0:
+        return list(rows)
+    cutoff_iso = ((reference_date or date.today()) - timedelta(days=lookback_days)).isoformat()
+    kept: list[dict[str, Any]] = []
+    for row in rows:
+        raw_val = row.get(date_key)
+        val_iso = raw_val.isoformat() if isinstance(raw_val, date) else str(raw_val or "")[:10]
+        if val_iso and val_iso >= cutoff_iso:
+            kept.append(row)
+    return kept
 
 
 def utc_now_iso() -> str:

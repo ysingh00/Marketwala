@@ -10,6 +10,8 @@ import pandas as pd
 import requests
 
 from parsing import (
+    DEFAULT_LOOKBACK_DAYS,
+    filter_recent_rows,
     normalize_buy_sell,
     parse_deals_csv,
     parse_indian_date,
@@ -195,7 +197,7 @@ def normalize_pledge_action(raw_trans_type: Any) -> str:
 def _extract_bse_pledge_rows(
     payload: Any,
     *,
-    lookback_days: int = 30,
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS,
     reference_date: date | None = None,
 ) -> list[dict]:
     """Normalize promoter pledge & unpledge records from BSE sddpledge/w."""
@@ -263,8 +265,8 @@ class BseClient:
         self.session = requests.Session()
         self.session.headers.update(BSE_HEADERS)
 
-    def fetch_large_deals(self) -> list[dict]:
-        """Fetch latest BSE Bulk Deals and Block Deals via BSE JSON endpoints."""
+    def fetch_large_deals(self, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> list[dict]:
+        """Fetch BSE Bulk Deals and Block Deals within lookback_days."""
         all_rows: list[dict] = []
         errors: list[str] = []
         for deal_type, url in (("BULK", BSE_BULK_API_URL), ("BLOCK", BSE_BLOCK_API_URL)):
@@ -281,9 +283,9 @@ class BseClient:
 
         if errors and not all_rows:
             raise BseFetchError(" | ".join(errors))
-        return all_rows
+        return filter_recent_rows(all_rows, date_key="trade_date", lookback_days=lookback_days)
 
-    def fetch_promoter_pledges(self, lookback_days: int = 30) -> list[dict]:
+    def fetch_promoter_pledges(self, lookback_days: int = DEFAULT_LOOKBACK_DAYS) -> list[dict]:
         """Fetch BSE SDD promoter pledge & unpledge disclosures within lookback_days."""
         try:
             resp = self.session.get(BSE_SDD_PLEDGE_API_URL, timeout=max(self.timeout, 45))
